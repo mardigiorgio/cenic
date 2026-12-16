@@ -1,0 +1,90 @@
+[project]
+name = "icf-warp"
+version = "0.1.0"
+description = "Warp GPU implementation of the ICF (Irrotational Contact Fields) rigid-body contact solver, as a Newton solver backend."
+readme = "README.md"
+authors = [
+    { name = "AIVC Lab and TRI" }
+]
+requires-python = ">=3.11,<3.14"
+# `newton[importers]` brings the USD/URDF/MJCF importers the examples need
+# (newton-usd-schemas, usd-core, trimesh, pycollada, scipy); `newton[sim]`
+# brings mujoco-warp + mujoco so Newton's SolverMuJoCo is available to
+# benchmark ICF against. pytest is a hard dependency so a bare `uv sync`
+# yields a checkout you can immediately test.
+dependencies = [
+    "numpy>=2.0",
+    # Floor, not an exact pin: `==6.0.2` is unsatisfiable alongside Isaac Lab, whose
+    # isaacsim-core requires pyyaml==6.0.3. Nothing in this package imports yaml.
+    "pyyaml>=6.0.2",
+    "warp-lang==1.16.0",
+    "newton[importers,sim]",
+    "pytest>=8.0",
+    "viser>=1.0.27",
+    "imageio-ffmpeg>=0.6.0",
+]
+
+[build-system]
+# Without this the project is never installed into the venv, and every entry
+# point has to paper over it: tests needed a sys.path hack in conftest.py, and
+# the root scripts only imported from the repo root.
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["icf_warp"]
+
+[project.optional-dependencies]
+# Everything Newton's own examples need: the OpenGL viewer (pyglet + imgui),
+# asset download (GitPython, for robot_g1/robot_h1), textures/recording
+# (Pillow), and the ONNX policy runtime warp-nn (robot_anymal_c_walk,
+# robot_policy, mpm_anymal).
+#
+# Defer to `newton[examples]` rather than restating that list here: it was
+# previously hand-copied and silently drifted out of date when Newton moved its
+# policy examples from torch.jit to ONNX, which broke robot_anymal_c_walk.
+#
+# torch is *not* in Newton's examples extra (it keeps torch in torch-cu12 /
+# torch-cu13, which pin a CUDA build). The `selection_*` examples import it, so
+# it is requested unpinned here to stay portable across CUDA versions.
+examples = [
+    "newton[examples]",
+    "torch>=2.2",
+]
+
+[tool.uv]
+index-url = "https://pypi.org/simple"
+index-strategy = "unsafe-best-match"
+# onnx (pulled by warp-nn[onnx] for the ONNX policy examples) needs
+# ml_dtypes.float4_e2m1fn, which only exists in ml-dtypes>=0.5.
+constraint-dependencies = ["ml-dtypes>=0.5.1"]
+
+[tool.uv.sources]
+# Pinned to an exact commit, not a branch, and kept byte-identical to
+# `[tool.isaaclab.versions].newton` in the IsaacLab_icf checkout: the Isaac Lab
+# RL comparison runs ICF and SolverMuJoCo over one shared Newton build, so a
+# branch that moves under either side would silently change the physics being
+# compared. This commit is `release-1.5` HEAD as of 2026-08-11, the branch Isaac
+# Lab's own `isaaclab_newton` is developed against. Moving it means editing both
+# repos together and re-running both test suites.
+newton = { git = "https://github.com/newton-physics/newton.git", rev = "cca3bb8a17a3620a1343df3cf12c625e4161b317" }
+
+[dependency-groups]
+dev = [
+    "ruff>=0.8.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+indent-width = 4
+
+[tool.ruff.lint]
+# `x = float(0.0)` / `x = int(0)` is how you declare a *mutable* variable inside a
+# Warp kernel. A bare literal is a compile-time constant, and mutating one in a
+# dynamic loop is a hard codegen error ("Error mutating a constant x inside a
+# dynamic loop"). Both rules autofix the wrapper away and break every kernel that
+# accumulates in a loop, so they stay off repo-wide.
+ignore = ["UP018", "RUF046"]
