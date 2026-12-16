@@ -1,0 +1,446 @@
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# All rights reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""Reward terms of the rig-standard mug hang (RIG_STANDARD.md).
+
+Isaac Lab lift's reach, grasp and lift terms (``standard_rewards``) carry the mug up; they stop paying once the
+handle is threaded on the branch, so holding a threaded mug earns nothing more. The approach to the branch and the
+threading are a potential (Ng, Harada and Russell 1999), the ManiSkill peg-insertion pattern of a pre-insert kernel
+plus an insert stage: the handle loop's distance to the branch axis, paid face-on, and the threading itself. Once
+threaded the potential no longer needs the grasp, so opening the gripper loses none of it. The task's income is the
+hung state of robosuite ToolHang and RLBench place_cups: threaded, released, at rest, resting on the tree, tree
+upright; held for ``hold_steps`` it counts as a success. The success does not end the episode, so the earlier the
+mug hangs the more it earns.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+import torch
+
+from isaaclab.managers import ManagerTermBase, SceneEntityCfg
+from isaaclab.utils.math import quat_apply, quat_apply_inverse, quat_inv, quat_mul
+
+from ..trossen_mug_lift import standard_rewards as std
+from ..trossen_mug_lift.mdp import _finite, _pad_force_mags, mug_rim_ee_distance
+from .mdp import _LOOP_CENTER_B, branch_frame, branch_through_handle, tree_tilt
+
+if TYPE_CHECKING:
+    from isaaclab.envs import ManagerBasedRLEnv
+
+
+# The stretch of the branch axis [m from the branch's base frame] on which a handle crossing counts as threaded.
+_S_RANGE = (-0.005, 0.105)
+
+
+def _threaded(env: ManagerBasedRLEnv, branch_base_env, branch_axis_env, s_range=_S_RANGE) -> torch.Tensor:
+    return branch_through_handle(env, branch_base_env, branch_axis_env, s_range).float()
+
+
+def hang_reach(
+    env, std_m: float, rim_height: float, rim_radius: float, branch_base_env, branch_axis_env, s_range=_S_RANGE
+):
+    """The lift's reach to the grasp circle, until the handle is threaded."""
+    reach = mug_rim_ee_distance(env, std_m, rim_height, rim_radius)
+    return reach * (1.0 - _threaded(env, branch_base_env, branch_axis_env, s_range))
+
+
+def hang_held(env, sensor_name: str, threshold: float, gate: str, branch_base_env, branch_axis_env, s_range=_S_RANGE):
+    """The lift's grasp term, until the handle is threaded."""
+    held = std.object_held(env, sensor_name, threshold, gate)
+    return held * (1.0 - _threaded(env, branch_base_env, branch_axis_env, s_range))
+
+
+def hang_lifted_held(
+    env,
+    minimal_height: float,
+    sensor_name: str,
+    threshold: float,
+    gate: str,
+    branch_base_env,
+    branch_axis_env,
+    s_range=_S_RANGE,
+):
+    """The lift's lifted-and-held term, until the handle is threaded."""
+    lifted = std.object_lifted_held(env, minimal_height, sensor_name, threshold, gate)
+    return lifted * (1.0 - _threaded(env, branch_base_env, branch_axis_env, s_range))
+
+
+def hang_goal_distance(
+    env,
+    std_m: float,
+    minimal_height: float,
+    command_name: str,
+    sensor_name: str,
+    threshold: float,
+    gate: str,
+    branch_base_env,
+    branch_axis_env,
+    s_range=_S_RANGE,
+):
+    """The lift's goal tracking toward the hung pose (the tree-relative command), while lifted and held and until the
+    handle is threaded: the carry to the branch, which the face-on potential alone does not direct."""
+    tracking = std.object_goal_distance(env, std_m, minimal_height, command_name, sensor_name, threshold, gate)
+    return tracking * (1.0 - _threaded(env, branch_base_env, branch_axis_env, s_range))
+
+
+def pre_insert_keypoint_distance(
+    env,
+    target_pose_env: tuple[float, ...],
+    keypoints: tuple[tuple[float, float, float], ...],
+    tree_cfg: SceneEntityCfg = SceneEntityCfg("tree"),
+) -> torch.Tensor:
+    """Mean distance between the mug's body-frame ``keypoints`` and the same keypoints at ``target_pose_env``
+    (x, y, z, qx, qy, qz, qw), a mug pose given for the tree's authored placement and carried with the live tree."""
+    obj = env.scene["object"]
+    tree = env.scene[tree_cfg.name]
+    origins = env.scene.env_origins
+    dev = origins.device
+    n = origins.shape[0]
+    tgt = torch.tensor(target_pose_env, device=dev, dtype=origins.dtype).unsqueeze(0).expand(n, 7)
+    d_p, d_q = tree.data.default_root_state.torch[:, :3], tree.data.default_root_state.torch[:, 3:7]
+    t_p, t_q = tree.data.root_pos_w.torch - origins, tree.data.root_quat_w.torch
+    rel_p = quat_apply_inverse(d_q, tgt[:, :3] - d_p)
+    rel_q = quat_mul(quat_inv(d_q), tgt[:, 3:7])
+    goal_p = t_p + quat_apply(t_q, rel_p)
+    goal_q = quat_mul(t_q, rel_q)
+    k = torch.tensor(keypoints, device=dev, dtype=origins.dtype)
+    m = k.shape[0]
+    kk = k.unsqueeze(0).expand(n, m, 3).reshape(-1, 3)
+    now_p = obj.data.root_pos_w.torch - origins
+    now = now_p.repeat_interleave(m, 0) + quat_apply(obj.data.root_quat_w.torch.repeat_interleave(m, 0), kk)
+    goal = goal_p.repeat_interleave(m, 0) + quat_apply(goal_q.repeat_interleave(m, 0), kk)
+    return torch.linalg.vector_norm(now - goal, dim=-1).reshape(n, m).mean(dim=1)
+
+
+def hang_pre_insert_distance(
+    env,
+    std_m: float,
+    target_pose_env: tuple[float, ...],
+    keypoints: tuple[tuple[float, float, float], ...],
+    minimal_height: float,
+    sensor_name: str,
+    threshold: float,
+    gate: str,
+    branch_base_env,
+    branch_axis_env,
+    s_range=_S_RANGE,
+    tree_cfg: SceneEntityCfg = SceneEntityCfg("tree"),
+):
+    """The carry to the branch, on keypoints (Factory, Narang et al. 2022) and to a pre-insertion pose (the ManiSkill
+    peg pattern): 1 - tanh(d / std) of ``pre_insert_keypoint_distance`` to a held mug pose with the handle loop on
+    the branch axis just off its tip. Paid while the mug is lifted and held and until the handle is threaded. The
+    mug's hung pose is no carry target: the rim pinch cannot hold the mug in that orientation at the tree, so
+    tracking its position parks the mug beside the branch in an orientation that cannot thread."""
+    distance = pre_insert_keypoint_distance(env, target_pose_env, keypoints, tree_cfg)
+    paid = std.object_lifted_held(env, minimal_height, sensor_name, threshold, gate)
+    paid = paid * (1.0 - _threaded(env, branch_base_env, branch_axis_env, s_range))
+    return _finite(paid * (1.0 - torch.tanh(distance / std_m)))
+
+
+def carry_insert_value(
+    env,
+    std_coarse: float,
+    std_fine: float,
+    target_pose_env: tuple[float, ...],
+    keypoints: tuple[tuple[float, float, float], ...],
+    s_start: float,
+    s_end: float,
+    lateral_tol: float,
+    face_on_min: float,
+    branch_base_env,
+    branch_axis_env,
+    approach: float = 0.015,
+    tree_cfg: SceneEntityCfg = SceneEntityCfg("tree"),
+) -> torch.Tensor:
+    """The carry to the branch and the threading as two stages, from the mug's and the tree's poses alone.
+
+    Stage 1, the carry: keypoint kernels (Factory, Narang et al. 2022) to the pre-insertion pose, 0.75 of a coarse and
+    0.25 of a fine 1 - tanh(d / std), in [0, 1]. Stage 2, the insertion (the staged dense reward of ManiSkill's peg
+    insertion: the number of stages done plus the current stage's share): 1 plus the share of the way covered along
+    the branch axis from ``approach`` before the pre-insertion station ``s_start`` to the held depth ``s_end``, times
+    how well the handle loop is lined up with the branch. The line-up is full with the loop's centre within
+    ``lateral_tol`` of the axis and the loop face-on beyond ``face_on_min``, and falls linearly to nothing at twice
+    the tolerance and at twice the face-on shortfall, so the stage has no edge to fall off. The value is the larger
+    of the two stages: it rises all the way from the carry through the station to the held depth, so no pose short
+    of the held depth is a place to stay."""
+    distance = pre_insert_keypoint_distance(env, target_pose_env, keypoints, tree_cfg)
+    carry = 0.75 * (1.0 - torch.tanh(distance / std_coarse)) + 0.25 * (1.0 - torch.tanh(distance / std_fine))
+    obj = env.scene["object"]
+    p = obj.data.root_pos_w.torch - env.scene.env_origins
+    q = obj.data.root_quat_w.torch
+    loop = p + quat_apply(q, torch.tensor(_LOOP_CENTER_B, device=p.device, dtype=p.dtype).expand_as(p))
+    b0, ax = branch_frame(env, branch_base_env, branch_axis_env, p)
+    along = ((loop - b0) * ax).sum(dim=-1)
+    lateral = torch.linalg.vector_norm(loop - (b0 + along.unsqueeze(-1) * ax), dim=-1)
+    normal = quat_apply(q, torch.tensor([0.0, 1.0, 0.0], device=p.device, dtype=p.dtype).expand_as(p))
+    face_on = (normal * ax).sum(dim=-1).abs()
+    entry = s_start + approach
+    on_the_way = ((along < entry) & (along > s_end - approach)).float()
+    lined_up = (2.0 - lateral / lateral_tol).clamp(0.0, 1.0) * (
+        1.0 + (face_on - face_on_min) / (1.0 - face_on_min)
+    ).clamp(0.0, 1.0)
+    depth = ((entry - along) / (entry - s_end)).clamp(0.0, 1.0)
+    return torch.maximum(carry, on_the_way * lined_up * (1.0 + depth))
+
+
+def hang_carry_insert(
+    env,
+    std_coarse: float,
+    std_fine: float,
+    target_pose_env: tuple[float, ...],
+    keypoints: tuple[tuple[float, float, float], ...],
+    s_start: float,
+    s_end: float,
+    lateral_tol: float,
+    face_on_min: float,
+    minimal_height: float,
+    sensor_name: str,
+    threshold: float,
+    gate: str,
+    branch_base_env,
+    branch_axis_env,
+    approach: float = 0.015,
+    tree_cfg: SceneEntityCfg = SceneEntityCfg("tree"),
+):
+    """:func:`carry_insert_value`, paid while the mug is lifted and held."""
+    value = carry_insert_value(
+        env,
+        std_coarse,
+        std_fine,
+        target_pose_env,
+        keypoints,
+        s_start,
+        s_end,
+        lateral_tol,
+        face_on_min,
+        branch_base_env,
+        branch_axis_env,
+        approach,
+        tree_cfg,
+    )
+    paid = std.object_lifted_held(env, minimal_height, sensor_name, threshold, gate)
+    return _finite(paid * value)
+
+
+def _loop_centre(env: ManagerBasedRLEnv) -> torch.Tensor:
+    """The centre of the mug's handle loop in the env frame."""
+    obj = env.scene["object"]
+    p = obj.data.root_pos_w.torch - env.scene.env_origins
+    offset = torch.tensor(_LOOP_CENTER_B, device=p.device, dtype=p.dtype).expand_as(p)
+    return p + quat_apply(obj.data.root_quat_w.torch, offset)
+
+
+def approach_overspeed(
+    point_prev: torch.Tensor,
+    point_now: torch.Tensor,
+    branch_base: torch.Tensor,
+    branch_axis: torch.Tensor,
+    s_range: tuple[float, float],
+    floor: float,
+    time_to_branch: float,
+    step_dt: float,
+    cap: float = 2.0,
+) -> torch.Tensor:
+    """Speed of a point over one control step above what its distance to a branch allows [m/s].
+
+    The speed is the distance between the point's two positions over ``step_dt``. The allowed speed is ``floor`` plus
+    the point's distance to the branch axis segment (``s_range`` along ``branch_axis`` from ``branch_base``) at the end
+    of the step over ``time_to_branch``: a point that keeps to it never closes on the branch faster than it could
+    cover the remaining distance in ``time_to_branch``, so it arrives at ``floor``; far from the branch the allowance
+    exceeds any speed of the arm. The excess is counted up to ``cap``."""
+    speed = torch.linalg.vector_norm(point_now - point_prev, dim=-1) / step_dt
+    along = ((point_now - branch_base) * branch_axis).sum(dim=-1).clamp(s_range[0], s_range[1])
+    distance = torch.linalg.vector_norm(point_now - (branch_base + along.unsqueeze(-1) * branch_axis), dim=-1)
+    return (speed - (floor + distance / time_to_branch)).clamp(min=0.0, max=cap)
+
+
+class loop_approach_overspeed(ManagerTermBase):
+    """:func:`approach_overspeed` of the handle loop's centre while the mug is held and for ``release_window_s`` after
+    the hand lets go. Summed over an episode by the reward manager it is the distance the loop travelled faster than
+    its distance to the branch allowed, so with a negative weight a mug carried onto the branch at the speed of the
+    carry is charged for the stretch it did not slow down on, and a carry elsewhere, however fast, is not. The window
+    after the release charges a mug let go at speed like one carried on at that speed, so letting go early saves
+    nothing; a mug set down on the branch and then let go is at rest in it. Read from the loop's positions, like
+    :class:`~isaaclab_tasks.contrib.trossen_mug_lift.standard_rewards.free_body_path`. The first step of an episode
+    is not charged: it starts from the pose the reset wrote. Without ``sensor_name`` the term is not gated on the
+    grasp."""
+
+    _NEVER_HELD = 1 << 20
+
+    def __init__(self, cfg, env: ManagerBasedRLEnv):
+        super().__init__(cfg, env)
+        self._p = _loop_centre(env).clone()
+        self._steps_since_held = torch.full((env.num_envs,), self._NEVER_HELD, device=env.device, dtype=torch.long)
+
+    def reset(self, env_ids=None):
+        if env_ids is None:
+            env_ids = slice(None)
+        self._p[env_ids] = _loop_centre(self._env)[env_ids]
+        self._steps_since_held[env_ids] = self._NEVER_HELD
+
+    def __call__(
+        self,
+        env: ManagerBasedRLEnv,
+        floor: float,
+        time_to_branch: float,
+        branch_base_env,
+        branch_axis_env,
+        s_range=_S_RANGE,
+        sensor_name: str | None = None,
+        threshold: float = 0.01,
+        gate: str = "clamp",
+        release_window_s: float = 0.0,
+        cap: float = 2.0,
+    ) -> torch.Tensor:
+        loop = _loop_centre(env)
+        b0, ax = branch_frame(env, branch_base_env, branch_axis_env, loop)
+        over = approach_overspeed(self._p, loop, b0, ax, s_range, floor, time_to_branch, env.step_dt, cap)
+        self._p[:] = loop
+        over = over * (env.episode_length_buf > 1).float()
+        if sensor_name is not None:
+            held = std.object_held(env, sensor_name, threshold, gate) > 0.5
+            self._steps_since_held = torch.where(held, 0, self._steps_since_held + 1).clamp(max=self._NEVER_HELD)
+            # whole control steps, so the window does not hinge on a float product at its edge
+            over = over * (self._steps_since_held <= round(release_window_s / env.step_dt)).float()
+        return _finite(over)
+
+
+def hang_released_on_branch(
+    env, sensor_name: str, threshold: float, gate: str, branch_base_env, branch_axis_env, s_range=_S_RANGE
+) -> torch.Tensor:
+    """1 while the branch threads the handle and the pads do not clamp the mug: the mug has been let go onto the
+    branch. It covers the steps between opening the hand and the hang itself, when a pad may still rest on the mug
+    or the mug still swings and neither the held terms nor :class:`hung_released` pay."""
+    held = std.object_held(env, sensor_name, threshold, gate)
+    return _finite(_threaded(env, branch_base_env, branch_axis_env, s_range) * (1.0 - held))
+
+
+def _loop_kernel(env, std_m: float, branch_base_env, branch_axis_env, s_range=_S_RANGE) -> torch.Tensor:
+    """1 - tanh(d / std) of the handle-loop centre to the branch axis segment, times how face-on the loop meets the
+    branch (|branch axis . loop normal|): a loop beside the branch earns nothing."""
+    obj = env.scene["object"]
+    p = obj.data.root_pos_w.torch - env.scene.env_origins
+    q = obj.data.root_quat_w.torch
+    loop = p + quat_apply(q, torch.tensor(_LOOP_CENTER_B, device=p.device, dtype=p.dtype).expand_as(p))
+    b0, ax = branch_frame(env, branch_base_env, branch_axis_env, p)
+    t = ((loop - b0) * ax).sum(dim=-1).clamp(s_range[0], s_range[1])
+    d = torch.linalg.vector_norm(loop - (b0 + t.unsqueeze(-1) * ax), dim=-1)
+    normal = quat_apply(q, torch.tensor([0.0, 1.0, 0.0], device=p.device, dtype=p.dtype).expand_as(p))
+    face_on = (normal * ax).sum(dim=-1).abs()
+    return (1.0 - torch.tanh(d / std_m)) * face_on
+
+
+class hang_progress_potential(ManagerTermBase):
+    """Potential-based shaping of the approach to the branch and the threading: Phi = w_pre * loop kernel (while the
+    mug is held or threaded) + w_thread * threaded, and each step pays gamma * Phi - Phi_prev, divided by the step
+    time so the weights are return per unit of potential. Telescoping, it leaves the optimal policy unchanged."""
+
+    def __init__(self, cfg, env: ManagerBasedRLEnv):
+        super().__init__(cfg, env)
+        self._phi_prev = torch.zeros(env.num_envs, device=env.device)
+
+    def reset(self, env_ids=None):
+        if env_ids is None:
+            env_ids = slice(None)
+        self._phi_prev[env_ids] = 0.0
+
+    def __call__(
+        self,
+        env: ManagerBasedRLEnv,
+        std_m: float,
+        w_pre: float,
+        w_thread: float,
+        gamma: float,
+        sensor_name: str,
+        threshold: float,
+        gate: str,
+        branch_base_env,
+        branch_axis_env,
+        s_range=_S_RANGE,
+    ) -> torch.Tensor:
+        threaded = _threaded(env, branch_base_env, branch_axis_env, s_range)
+        held = std.object_held(env, sensor_name, threshold, gate)
+        engaged = torch.maximum(held, threaded)
+        phi = _finite(
+            w_pre * engaged * _loop_kernel(env, std_m, branch_base_env, branch_axis_env, s_range) + w_thread * threaded
+        )
+        shaped = (gamma * phi - self._phi_prev) / env.step_dt
+        self._phi_prev[:] = phi
+        return shaped
+
+
+class hung_released(ManagerTermBase):
+    """1 while the mug hangs: the branch threads the handle, no pad touches the mug, the mug is at rest and rests on
+    the tree, and the tree stands upright. Held for ``hold_steps`` consecutive steps it latches a success, logged per
+    finished episode as Metrics/hang_success and read by the success-gated curricula. ``_holds`` is the condition of
+    the current step, for the terms that pay only while the hang stands."""
+
+    def __init__(self, cfg, env: ManagerBasedRLEnv):
+        super().__init__(cfg, env)
+        self._count = torch.zeros(env.num_envs, device=env.device)
+        self._succeeded = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+        self._holds = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+
+    def reset(self, env_ids=None):
+        if env_ids is None:
+            env_ids = slice(None)
+        self._env.extras.setdefault("log", {})["Metrics/hang_success"] = float(self._succeeded[env_ids].float().mean())
+        self._count[env_ids] = 0.0
+        self._succeeded[env_ids] = False
+        self._holds[env_ids] = False
+
+    def __call__(
+        self,
+        env: ManagerBasedRLEnv,
+        sensor_name: str,
+        tree_sensor_name: str,
+        threshold: float,
+        max_speed: float,
+        max_tree_tilt: float,
+        hold_steps: int,
+        branch_base_env,
+        branch_axis_env,
+        s_range=_S_RANGE,
+    ) -> torch.Tensor:
+        obj = env.scene["object"]
+        released = (_pad_force_mags(env, sensor_name) < threshold).all(dim=1)
+        calm = torch.linalg.vector_norm(obj.data.root_lin_vel_w.torch, dim=-1) < max_speed
+        on_tree = (_pad_force_mags(env, tree_sensor_name) > threshold).any(dim=1)
+        upright = tree_tilt(env) < max_tree_tilt
+        hung = (
+            branch_through_handle(env, branch_base_env, branch_axis_env, s_range) & released & calm & on_tree & upright
+        )
+        self._count = torch.where(hung, self._count + 1.0, torch.zeros_like(self._count))
+        self._succeeded |= self._count >= hold_steps
+        self._holds = hung
+        return hung.float()
+
+
+def reset_held_start(
+    env: ManagerBasedRLEnv,
+    env_ids: torch.Tensor,
+    pose: dict[str, float],
+    fraction: float,
+    trajectory: list,
+    record_as: str = "_held_started",
+    clear_flags: tuple[str, ...] = ("_bank_started",),
+    tree_cfg: SceneEntityCfg = SceneEntityCfg("tree"),
+    skip_env_ids: tuple[int, ...] = (),
+):
+    """The hang's near-goal starts (``standard_rewards.reset_held_start``): the recorded states hold for the tree's
+    authored pose, so the tree of a selected env goes back to it after its placement randomization."""
+    std.reset_held_start(
+        env,
+        env_ids,
+        pose,
+        fraction,
+        trajectory,
+        record_as,
+        clear_flags,
+        restore_assets=(tree_cfg.name,),
+        skip_env_ids=skip_env_ids,
+    )

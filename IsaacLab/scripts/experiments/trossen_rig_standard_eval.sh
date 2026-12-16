@@ -1,0 +1,96 @@
+#!/bin/bash
+# The numbers a rig-standard checkpoint is judged by: the policy's mean action (no exploration noise), no viewer,
+# 256 worlds. The board: from the pre-grasp and from home with the move that hands over to the policy on the rig. The
+# tree, on the real tree's mass bracket: from its handover pose (the fingertips above the mug's rim, not following the
+# mug's placement) and from home with the move that ends there.
+#
+#   TASK=tree CKPT=logs/rsl_rl/trossen_mug_lift/<run>/model_2150.pt scripts/experiments/trossen_rig_standard_eval.sh
+#   TASK=board CKPT=logs/rsl_rl/trossen_mug_lift/<run>/model_1000.pt scripts/experiments/trossen_rig_standard_eval.sh
+#
+# Options (env vars): TASK=board|tree  CKPT=<checkpoint>  SOLVER=icf  NUM_ENVS=256
+#   OUT_DIR=../runlogs/rig_standard/eval   results as <run>_<checkpoint>_{pregrasp,home}.json beside their logs
+#   STARTS="pregrasp home"                 which evaluations to run; the tree's are start (the task's own), handover, home
+#   STUDENT=1                              the checkpoint is a rig student (trossen_rig_student.sh), in its distillation task;
+#                                          with POLICY=teacher a teacher's checkpoint acts from the teacher tower there
+#   BUNDLE=<dir>                           with STUDENT=1 STARTS=home: the exported bundle's rig runtime acts, fed joint
+#                                          positions only, and is held step by step to the checkpoint's policy
+#   PLACEMENT_SCALE=<x>                    the bodies' placement errors (object, tree, rack) as this fraction of the
+#                                          task's own; 0 puts every body on its mark
+#   TAG_SUFFIX=<text>                      appended to the result file names
+# The task knobs are the launcher's (trossen_rig_standard.sh); a checkpoint is evaluated under the limiter and the
+# gripper mode it was trained with.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+export OMNI_KIT_ACCEPT_EULA=YES
+export VIRTUAL_ENV="${VIRTUAL_ENV:-$HOME/Documents/code/icra2027/.venv}"
+export TROSSEN_RAILS=1 PXR_WORK_THREAD_LIMIT=1 ICF_MAX_RIGID_CONTACT=1024
+export S2R_CMD_VEL_CAP="${S2R_CMD_VEL_CAP:-1.0}" S2R_CMD_ACC_CAP="${S2R_CMD_ACC_CAP:-4.0}" S2R_GRIP_BINARY="${S2R_GRIP_BINARY:-1}"
+# no viewer, the task's schedules at their start, no relative actions: values left in the shell must not reach the config
+unset S2R_ARM_RELATIVE_STEP S2R_DEV_VIDEO S2R_DEV_VIDEO_NUM_ENVS S2R_TREE_RAMP_DONE_ITERS
+TASK=${TASK:?TASK=board or TASK=tree}
+CKPT=${CKPT:?CKPT=<checkpoint file>}
+[ -f "$CKPT" ] || { echo "no checkpoint $CKPT" >&2; exit 2; }
+SOLVER=${SOLVER:-icf}; NUM_ENVS=${NUM_ENVS:-256}
+# STUDENT=1: the checkpoint is a rig student (trossen_rig_student.sh), evaluated in its distillation task; with
+# POLICY=teacher the checkpoint is a teacher's, acting from the teacher tower in the student's world
+EXTRA=()
+if [ "${STUDENT:-0}" = "1" ]; then
+  if [ "$TASK" = "tree" ]; then EXTRA=(--task IsaacContrib-MugHang-Trossen-Std-Distill-v0); else EXTRA=(--task IsaacContrib-BoardPick-Trossen-Distill-v0); fi
+  EXTRA+=(--policy "${POLICY:-own}")
+fi
+# BUNDLE=<exported bundle dir>: the rig runtime of that bundle acts, fed the joint positions only (STARTS=home)
+if [ -n "${BUNDLE:-}" ]; then EXTRA+=(--runtime_bundle "$BUNDLE"); fi
+# PLACEMENT_SCALE=<x>: the bodies' placement errors as this fraction of the task's own (0: all on their marks)
+if [ -n "${PLACEMENT_SCALE:-}" ]; then EXTRA+=(--placement_scale "$PLACEMENT_SCALE"); fi
+# TEACHER_LABELS=1 (with POLICY=teacher): the teacher acts on its actions as the task shapes them into the student's
+# targets, which is what it then reads back as its last action in a distillation rollout
+if [ "${TEACHER_LABELS:-0}" = "1" ]; then EXTRA+=(--teacher_labels); fi
+if [ -n "${PROBE_ARGS:-}" ]; then read -r -a _probe_args <<< "$PROBE_ARGS"; EXTRA+=("${_probe_args[@]}"); fi
+if [ "$TASK" = "tree" ]; then STARTS=${STARTS:-handover home}; else STARTS=${STARTS:-pregrasp home}; fi
+OUT_DIR=${OUT_DIR:-../runlogs/rig_standard/eval}
+mkdir -p "$OUT_DIR"
+TAG="$(basename "$(dirname "$CKPT")")_$(basename "$CKPT" .pt)${TAG_SUFFIX:-}"
+# the move from home on the rig: to a hover above the mug in 3 s, down to the handover pose in 1.5 s and 0.5 s at rest
+# there, where the policy takes over as at an episode start (arm joints [rad]: HANG_HOVER_ARM_Q and HANG_HANDOVER_ARM_Q
+# of the tree's config); the board's is one limited move to the pre-grasp
+TREE_HOVER="0.042 1.9697 1.8122 -0.9875 0.0 -0.043"
+TREE_HANDOVER="0.042 1.9561 1.6759 -0.8648 0.0 -0.043"
+for START in $STARTS; do
+  case "$TASK-$START" in
+    tree-start) PROBE=probe_hang_policy.py; ARGS=(--tree_mass end) ;;
+    tree-handover) PROBE=probe_hang_policy.py; ARGS=(--tree_mass end --approach_alpha 0.0) ;;
+    tree-home) PROBE=probe_hang_policy.py; ARGS=(--tree_mass end --handover_s 5.0 --approach_q $TREE_HOVER $TREE_HANDOVER $TREE_HANDOVER --approach_s 3.0 1.5 0.5 1.0 --fresh_handover) ;;
+    board-pregrasp) PROBE=probe_board_policy_extract.py; ARGS=(--bank 1.0) ;;
+    board-home) PROBE=probe_board_policy_extract.py; ARGS=(--bank 0.0 --handover_s 5.0 --times 5.0 8.0 10.0 13.5) ;;
+    *) echo "STARTS are pregrasp, home for the board and start (the task's own), handover, home for the tree; got '$TASK' '$START'" >&2; exit 2 ;;
+  esac
+  OUT="$OUT_DIR/${TAG}_$START"
+  echo "== $TASK from $START: $PROBE ${ARGS[*]}"
+  ./isaaclab.sh -p "scripts/probes/$PROBE" --checkpoint "$CKPT" --num_envs "$NUM_ENVS" "${ARGS[@]}" "${EXTRA[@]}" --out "$OUT.json" --solver "$SOLVER" physics=newton < /dev/null > "$OUT.log" 2>&1 || { echo "   failed, see $OUT.log" >&2; exit 1; }
+  "$VIRTUAL_ENV/bin/python" - "$TASK" "$OUT.json" <<'EOF'
+import json
+import sys
+
+task, path = sys.argv[1], sys.argv[2]
+r = json.load(open(path))
+if task == "tree":
+    row = r["levels"]["pre-grasp"]
+    end = row.get("hung_worlds_at_end", {})
+    print(f"   hung {row['hung']} of {row['worlds']}; not hung: {row['not_hung']}")
+    print(f"   seconds to hung (p10, median, p90): {row.get('seconds_to_hung_p10_median_p90')}")
+    print(f"   still hanging at the end with the arm off: {end.get('still_hanging_arm_off')}")
+    print(f"   arm to home at the end [rad] (p10, median, p90): {end.get('arm_to_home_rad_p10_median_p90')}")
+    print(f"   tree shift at the end [m] (p10, median, p90): {end.get('tree_shift_m_p10_median_p90')}")
+    if "mug_moved_in_the_handover_m_p10_median_p90" in row:
+        print(f"   mug moved by the move from home [m] (p10, median, p90): {row['mug_moved_in_the_handover_m_p10_median_p90']}")
+else:
+    n = sum(v[0] for v in r["success_latched"].values())
+    of = sum(v[1] for v in r["success_latched"].values())
+    early = {k: v["worlds"] for k, v in r["ended_early"].items() if v["worlds"]}
+    print(f"   success {n} of {of}; ended early: {early}")
+    print(f"   seconds to success (p10, median, p90): {r.get('seconds_to_success_p10_median_p90')}")
+if "runtime_bundle" in r:
+    print(f"   runtime in the loop: {r['runtime_bundle']}")
+print(f"   {path}")
+EOF
+done
