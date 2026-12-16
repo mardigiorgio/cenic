@@ -15,12 +15,13 @@ tasks, the training entry points, and the experiments.
 | `IsaacLab/` | Isaac Lab fork: tasks, training and evaluation entry points, the bridge from the environment to Newton, probes, launchers | `isaac-sim/IsaacLab` main at `47bf8f6aeb` |
 | `newton-adaptive/` | Newton fork: collision detection, `SolverMuJoCoAdaptive` | `newton-physics/newton` main at `71fe5e6388` |
 | `icf_warp_adaptive/` | ICF contact solver (`SolverICF`) and its adaptive stepping (`SolverICFAdaptive`) | `vincekurtz/icf_warp` dev at `7b324b2ad0` (a private repository) |
+| `sap_warp/` | SAP contact solver (`SolverSAP`), which the Newton fork wraps as `SolverSAPAdaptive` | `sap-sim/sap_warp` main at `c0c861cd37` |
 | `install/` | `install.sh`, `verify.py`, pinned versions, patches to installed packages | |
 | `part1/` | Solver-only experiments: benchmarks, result tables, figures | |
 | `part2/` | Training-campaign results and the constants behind them | |
 | `pyproject.toml`, `uv.lock` | The locked part of the environment | |
 
-The three component folders keep the names of the repositories they came from. Each import commit
+The four component folders keep the names of the repositories they came from. Each import commit
 records its source commit and lists what was left out; see `git log`.
 
 ## Install
@@ -36,7 +37,7 @@ bash install/install.sh
 ```
 
 The script builds `.venv` at the repository root and ends by running `install/verify.py`, which fails
-unless `newton`, `icf_warp` and the Isaac Lab packages all import from this tree, the USD assets are
+unless `newton`, `icf_warp`, the SAP solver and the Isaac Lab packages all load from this tree, the USD assets are
 real files rather than LFS pointers, and the three patches are applied. It is safe to re-run.
 
 After the install, a plain `uv sync` removes the Isaac Lab packages, because the lock does not name
@@ -59,8 +60,9 @@ folder's own pins instead of this repository's; use the root `.venv` for everyth
 | `rsl_rl_lcp.patch` | `rsl_rl/algorithms/ppo.py`: adds a gradient penalty on the policy's log-probability with respect to the observations to the PPO loss, coefficient 0.002 (Lipschitz-constrained policies, arXiv:2410.11825) | Smoother actions. The PPO update is therefore not stock rsl_rl |
 | `kit_usd_config_thread_limit.patch`, `kit_simulation_app_thread_limit.patch` | Two places where Kit sets `PXR_WORK_THREAD_LIMIT` | They overwrote the value a launcher exports; with the patches the caller's value wins |
 
-The ICF solver has no installed package. The Isaac Lab physics bridge and the `part1` benchmarks put
-`icf_warp_adaptive/` on `sys.path`; `ICF_WARP_PATH` points them at another checkout.
+The ICF and SAP solvers have no installed package. The Isaac Lab physics bridge and the `part1`
+benchmarks put `icf_warp_adaptive/` on `sys.path`, and the Newton fork does the same for `sap_warp/`;
+`ICF_WARP_PATH` and `SAP_WARP_PATH` point them at other checkouts.
 
 ## Train a policy
 
@@ -85,7 +87,8 @@ console log goes to `runlogs/` at the repository root. Neither is tracked.
 | `mujoco-adaptive` | MuJoCo Warp under the per-world step-doubling controller |
 | `icf` | ICF, fixed step |
 | `icf-adaptive` | ICF under the per-world step-doubling controller |
-| `sap`, `sap-adaptive` | SAP, fixed step and adaptive; both need a `sap_warp` checkout, which is not part of this repository |
+| `sap` | SAP, fixed step |
+| `sap-adaptive` | SAP under the per-world step-doubling controller |
 
 ## Where a training step spends its time
 
@@ -123,7 +126,7 @@ cd icf_warp_adaptive
 
 ## What differs from upstream
 
-For the two public upstreams, the changes are one command away:
+For the three public upstreams, the changes are one command away:
 
 ```shell
 git fetch --depth 1 https://github.com/isaac-sim/IsaacLab.git 47bf8f6aeb80b2a5dbe272b0f3bf180bfe83c125
@@ -131,6 +134,9 @@ git diff --stat FETCH_HEAD HEAD:IsaacLab
 
 git fetch --depth 1 https://github.com/newton-physics/newton.git 71fe5e63889e1368e186882dfb000623b4c9a434
 git diff --stat FETCH_HEAD HEAD:newton-adaptive
+
+git fetch --depth 1 https://github.com/sap-sim/sap_warp.git c0c861cd37b23b3213062f3fcecf7a3c05b17787
+git diff --stat FETCH_HEAD HEAD:sap_warp
 ```
 
 In short:
@@ -146,6 +152,8 @@ In short:
 - `icf_warp_adaptive/`: `icf_warp/solver_adaptive.py` and `adaptive_params.py`, changes across the
   solve kernels, and `DEVIATIONS.md`, which lists where the adaptive solver departs from the CENIC
   paper.
+- `sap_warp/`: changes to the solver kernels and its Newton runtime under `sim/`, and to
+  `sap_with_newton.py`.
 
 ## Experiments
 
@@ -159,7 +167,6 @@ In short:
 
 ## Not in this repository
 
-- `sap_warp`, the SAP solver. `install/verify.py` reports the two SAP choices as unavailable without it.
 - The robot-side runtime and the exported policies for the Trossen rig.
 - Training run folders, checkpoints and console logs.
 - The system-identification pipeline and the paper, which have their own repositories.
@@ -174,6 +181,6 @@ In short:
 ## Licenses
 
 Each component folder carries the license of its upstream: `IsaacLab/LICENSE`,
-`newton-adaptive/LICENSE.md`, `icf_warp_adaptive/LICENSE`. `newton-adaptive/scripts/assets/lbm` holds
+`newton-adaptive/LICENSE.md`, `icf_warp_adaptive/LICENSE`, `sap_warp/LICENSE`. `newton-adaptive/scripts/assets/lbm` holds
 third-party object models; `fetch_lbm_spatula.py` under `contrib/g1_spatula_lift/assets` names their
 source, the `lbm_eval` release of the Toyota Research Institute.
