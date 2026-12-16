@@ -3,7 +3,8 @@
 Test cases and diagrams follow Kurtz & Castro, *CENIC* (arXiv:2511.08771;
 `\cite{cenic}` below); every point states its accuracy ε_acc or time step δt.
 Regenerate everything with
-`uv run python part1/bench/part1_plots.py && uv run python part1/bench/part1_tables.py`.
+`.venv/bin/python part1/bench/part1_plots.py && .venv/bin/python part1/bench/part1_keynumbers.py`
+from the repository root.
 
 ## Four arms
 
