@@ -1,0 +1,19 @@
+# environment built by install/install.sh
+.venv/
+
+# run outputs written beside the code by the launchers
+runlogs/
+wandb/
+
+# Python and editor leftovers
+__pycache__/
+*.py[cod]
+*.egg-info/
+.DS_Store
+*.swp
+imgui.ini
+nohup.out
+
+# credentials
+.netrc
+*.key
