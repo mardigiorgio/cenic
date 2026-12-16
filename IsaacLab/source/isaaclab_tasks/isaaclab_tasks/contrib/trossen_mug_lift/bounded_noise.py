@@ -26,10 +26,14 @@ class BoundedGaussianDistribution(GaussianDistribution):
 
     The projection writes the parameter in place, which is only safe when no graph that read it awaits its backward
     pass. The rollout builds the distribution without gradients, between optimizer updates; the update builds it with
-    gradients, more than once per backward pass.
+    gradients and can reuse the distribution for the gradient penalty.
 
     ``S2R_MEAN_ACTION_ENVS=<n>``: in the rollout the first ``n`` rows act on the mean. The env a development clip
     records is row 0, so the clip shows what the policy does without exploration noise, which is what is deployed."""
+
+    # PPO can reuse the mean during a gradient-enabled update. The scale
+    # is shared by all rows and mean_rows only affects rollout sampling.
+    _cenic_stateless_gaussian = True
 
     mean_rows = int(os.environ.get("S2R_MEAN_ACTION_ENVS", "0"))
 
@@ -44,7 +48,7 @@ class BoundedGaussianDistribution(GaussianDistribution):
 
     def sample(self) -> torch.Tensor:
         out = super().sample()
-        # the rollout samples without gradients; the update never samples
+        # Only rollouts with gradients disabled use deterministic rows.
         if self.mean_rows and not torch.is_grad_enabled() and out.shape[0] > self.mean_rows:
             out[: self.mean_rows] = self._distribution.mean[: self.mean_rows]
         return out

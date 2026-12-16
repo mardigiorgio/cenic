@@ -1,0 +1,257 @@
+--- a/rsl_rl/algorithms/ppo.py
++++ b/rsl_rl/algorithms/ppo.py
+@@ -14,10 +14,44 @@
+ from rsl_rl.env import VecEnv
+ from rsl_rl.extensions import RandomNetworkDistillation, Symmetry, resolve_rnd_config, resolve_symmetry_config
+ from rsl_rl.models import MLPModel
++from rsl_rl.modules import MLP, EmpiricalNormalization, GaussianDistribution
+ from rsl_rl.storage import RolloutStorage
+ from rsl_rl.utils import compile_model, resolve_callable, resolve_obs_groups, resolve_optimizer
+
+
++class _ELUGradient(torch.autograd.Function):
++    """Unit-alpha ELU derivative and its VJP for the LCP double backward."""
++
++    @staticmethod
++    def forward(ctx, g, x):
++        ctx.save_for_backward(g, x)
++        return torch.ops.aten.elu_backward(g, 1.0, 1.0, 1.0, False, x)
++
++    @staticmethod
++    def backward(ctx, h):
++        g, x = ctx.saved_tensors
++        # Keep ATen's multiplication order and strict x < 0 at the origin.
++        # With input_scale=1 the extra scale pass is redundant. Mask the
++        # fresh result in place instead of materializing two more tensors.
++        grad_g = torch.ops.aten.elu_backward(h, 1.0, 1.0, 1.0, False, x)
++        grad_x = torch.ops.aten.elu_backward(h * g, 1.0, 1.0, 1.0, False, x)
++        return grad_g, grad_x.mul_(x < 0)
++
++
++class _ELU(torch.autograd.Function):
++    @staticmethod
++    def forward(ctx, x):
++        ctx.save_for_backward(x)
++        return torch.nn.functional.elu(x)
++
++    @staticmethod
++    def backward(ctx, g):
++        (x,) = ctx.saved_tensors
++        if torch.is_grad_enabled():
++            return _ELUGradient.apply(g, x)
++        return torch.ops.aten.elu_backward(g, 1.0, 1.0, 1.0, False, x)
++
++
+ class PPO:
+     """Proximal Policy Optimization algorithm.
+
+@@ -26,6 +60,7 @@
+     """
+
+     _cenic_fast_ppo = False
++    _cenic_share_actor = True
+
+     actor: MLPModel
+     """The actor model."""
+@@ -189,6 +224,43 @@
+         if not self.normalize_advantage_per_mini_batch:
+             st.advantages = (st.advantages - st.advantages.mean()) / (st.advantages.std() + 1e-8)
+
++    def _share_actor_forward(self) -> bool:
++        # The two actor evaluations must have identical, deterministic
++        # means and a state-independent Gaussian with no sampling side effects.
++        actor = self.actor
++        dist = type(actor.distribution)
++        return (
++            self._cenic_share_actor
++            and not self.is_multi_gpu
++            and self.entropy_coef == 0.0
++            and self.desired_kl is not None
++            and self.schedule == "adaptive"
++            and type(actor.mlp) is MLP and type(self.critic.mlp) is MLP
++            and type(actor.obs_normalizer) in (nn.Identity, EmpiricalNormalization)
++            and all(
++                type(layer) is nn.Linear or (type(layer) is nn.ELU and layer.alpha == 1.0 and not layer.inplace)
++                for layer in chain(actor.mlp, self.critic.mlp)
++            )
++            and (dist is GaussianDistribution or dist.__dict__.get("_cenic_stateless_gaussian", False))
++            and not any(
++                m._forward_hooks or m._forward_pre_hooks or m._backward_hooks or m._backward_pre_hooks
++                for m in actor.modules()
++            )
++            and not any(p._backward_hooks or p._post_accumulate_grad_hooks for p in actor.parameters())
++            and any(p.requires_grad for p in actor.parameters())
++            and set(actor.parameters()).isdisjoint(self.critic.parameters())
++            and torch.device(self.device).type in ("cuda", "cpu")
++            and not torch.is_autocast_enabled(torch.device(self.device).type)
++            and all(p.dtype == torch.float32 for p in actor.parameters())
++        )
++
++    def _adjust_kl_rate(self, kl_mean: torch.Tensor) -> None:
++        # Compare a scalar tensor, preserving threshold rounding in its dtype.
++        if kl_mean > self.desired_kl * 2.0:
++            self.learning_rate = max(1e-5, self.learning_rate / 1.5)
++        elif kl_mean < self.desired_kl / 2.0 and kl_mean > 0.0:
++            self.learning_rate = min(1e-2, self.learning_rate * 1.5)
++
+     def update(self) -> dict[str, float]:
+         """Run optimization epochs over stored batches and return mean losses."""
+         mean_value_loss = 0
+@@ -210,6 +282,15 @@
+             and not self.symmetry and not self.rnd
+         )
+         metrics = []
++        lcp_coef = 0.002
++        share = reuse and lcp_coef > 0 and self._share_actor_forward()
++        self._cenic_used_shared_actor = share
++        if share:
++            policy_params = tuple(p for p in self.actor.parameters() if p.requires_grad)
++            trainable = policy_params + tuple(p for p in self.critic.parameters() if p.requires_grad)
++            cuda = torch.device(self.device).type == "cuda"
++            host_stats = torch.empty(2, device="cpu", dtype=torch.float32, pin_memory=cuda)
++            ready = torch.cuda.Event() if cuda else None
+
+         # Get mini-batch generator
+         if self.actor.is_recurrent or self.critic.is_recurrent:
+@@ -235,12 +316,25 @@
+
+             # Recompute actions log prob and entropy for current batch of transitions
+             # Note: We need to do this because we updated the policy with new parameters
+-            self.actor(
+-                batch.observations,
+-                masks=batch.masks,
+-                hidden_state=batch.hidden_states[0],
+-                stochastic_output=True,
+-            )
++            if share:
++                # The LCP derivative is with respect to raw observations.
++                obs_gp = batch.observations.clone(recurse=False)
++                for g in self.actor.obs_groups:
++                    obs_gp[g] = obs_gp[g].detach().requires_grad_(True)
++                mean = self.actor.get_latent(obs_gp)
++                for layer in self.actor.mlp:
++                    mean = _ELU.apply(mean) if type(layer) is nn.ELU else layer(mean)
++                self.actor.distribution.update(mean)
++                # Both samples are discarded by PPO. Keep the two contiguous
++                # normal draws in order, without scaling or shifting them.
++                noise = mean.new_empty(mean.shape).normal_()
++            else:
++                self.actor(
++                    batch.observations,
++                    masks=batch.masks,
++                    hidden_state=batch.hidden_states[0],
++                    stochastic_output=True,
++                )
+             actions_log_prob = self.actor.get_output_log_prob(batch.actions)  # type: ignore
+             values = self.critic(batch.observations, masks=batch.masks, hidden_state=batch.hidden_states[1])
+             # Note: We only keep the following tensors for the original samples in case of symmetry augmentation
+@@ -258,22 +352,27 @@
+                         torch.distributed.all_reduce(kl_mean, op=torch.distributed.ReduceOp.SUM)
+                         kl_mean /= self.gpu_world_size
+
+-                    # Update the learning rate only on the main process
+-                    if self.gpu_global_rank == 0:
+-                        if kl_mean > self.desired_kl * 2.0:
+-                            self.learning_rate = max(1e-5, self.learning_rate / 1.5)
+-                        elif kl_mean < self.desired_kl / 2.0 and kl_mean > 0.0:
+-                            self.learning_rate = min(1e-2, self.learning_rate * 1.5)
+-
+-                    # Update the learning rate for all GPUs
+-                    if self.is_multi_gpu:
+-                        lr_tensor = torch.tensor(self.learning_rate, device=self.device)
+-                        torch.distributed.broadcast(lr_tensor, src=0)
+-                        self.learning_rate = lr_tensor.item()
+-
+-                    # Update the learning rate for all parameter groups
+-                    for param_group in self.optimizer.param_groups:
+-                        param_group["lr"] = self.learning_rate
++                    if share:
++                        # The standard deviation is broadcast across rows. Check
++                        # it once, on the same transfer as KL, before Adam.
++                        check = torch.stack((kl_mean, distribution_params[1][0].amin()))
++                        host_stats.copy_(check, non_blocking=cuda)
++                        if ready is not None:
++                            ready.record(torch.cuda.current_stream(kl_mean.device))
++                    else:
++                        # Update the learning rate only on the main process
++                        if self.gpu_global_rank == 0:
++                            self._adjust_kl_rate(kl_mean)
++
++                        # Update the learning rate for all GPUs
++                        if self.is_multi_gpu:
++                            lr_tensor = torch.tensor(self.learning_rate, device=self.device)
++                            torch.distributed.broadcast(lr_tensor, src=0)
++                            self.learning_rate = lr_tensor.item()
++
++                        # Update the learning rate for all parameter groups
++                        for param_group in self.optimizer.param_groups:
++                            param_group["lr"] = self.learning_rate
+
+             # Surrogate loss
+             ratio = torch.exp(actions_log_prob - torch.squeeze(batch.old_actions_log_prob))  # type: ignore
+@@ -296,20 +395,24 @@
+             loss = surrogate_loss + self.value_loss_coef * value_loss - self.entropy_coef * entropy_mean
+
+             # Lipschitz-constrained policy (arXiv 2410.11825): ||d log pi / d obs||^2
+-            lcp_coef = 0.002
+             if lcp_coef > 0 and not self.actor.is_recurrent:
+-                # Replace the actor entries with detached leaves. MLPModel
+-                # concatenates inputs into independent storage before use.
+-                obs_gp = batch.observations.clone(recurse=not reuse)
+-                for g in self.actor.obs_groups:
+-                    obs_gp[g] = obs_gp[g].detach().requires_grad_(True)
+-                self.actor(obs_gp, stochastic_output=True)  # updates the distribution from obs_gp
+-                lp_gp = self.actor.get_output_log_prob(batch.actions)
++                if share:
++                    noise.normal_()
++                    lp_gp = actions_log_prob
++                else:
++                    # Replace the actor entries with detached leaves. MLPModel
++                    # concatenates inputs into independent storage before use.
++                    obs_gp = batch.observations.clone(recurse=not reuse)
++                    for g in self.actor.obs_groups:
++                        obs_gp[g] = obs_gp[g].detach().requires_grad_(True)
++                    self.actor(obs_gp, stochastic_output=True)  # updates the distribution from obs_gp
++                    lp_gp = self.actor.get_output_log_prob(batch.actions)
+                 grads = torch.autograd.grad(
+                     lp_gp.sum(), [obs_gp[g] for g in self.actor.obs_groups], create_graph=True
+                 )
+                 gp = sum(gr.pow(2).sum(-1) for gr in grads).mean()
+-                loss = loss + lcp_coef * gp
++                if not share:
++                    loss = loss + lcp_coef * gp
+
+             # RND loss
+             rnd_loss = self.rnd.compute_loss(batch.observations[:original_batch_size]) if self.rnd else None  # type: ignore
+@@ -322,7 +425,15 @@
+
+             # Compute the gradients for PPO
+             self.optimizer.zero_grad()
+-            loss.backward()
++            if share:
++                # Keep the original LCP-first parameter accumulation order.
++                # A single backward on the shared graph would add gradients
++                # before the matrix multiplies and change FP32 rounding.
++                (lcp_coef * gp).backward(inputs=policy_params, retain_graph=True)
++                del grads, gp
++                loss.backward(inputs=trainable)
++            else:
++                loss.backward()
+             # Compute the gradients for RND
+             if self.rnd:
+                 self.rnd.optimizer.zero_grad()
+@@ -335,6 +446,14 @@
+             # Apply the gradients for PPO
+             nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
+             nn.utils.clip_grad_norm_(self.critic.parameters(), self.max_grad_norm)
++            if share:
++                if ready is not None:
++                    ready.synchronize()
++                if not (host_stats[1] >= 0):
++                    raise RuntimeError("normal expects all elements of std >= 0.0")
++                self._adjust_kl_rate(host_stats[0])
++                for param_group in self.optimizer.param_groups:
++                    param_group["lr"] = self.learning_rate
+             self.optimizer.step()
+             # Apply the gradients for RND
+             if self.rnd:

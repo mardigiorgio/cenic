@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Run the standard tree task twice with identical physics limits and PPO settings.
 # From the repo root, bash IsaacLab/scripts/experiments/bench_icf_ppo.sh
+# Set PPO_ONLY=1 to keep physics, observation handling and batch caching
+# identical and isolate the single-forward update against the previous patch.
 set -euo pipefail
+ppo_only=${PPO_ONLY:-0}
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 root=$(cd .. && pwd)
 base=${BASE_REF:-22450f4123e207ab5bbc6c7c85e023aeb87a8fcd}
@@ -21,10 +24,16 @@ mkdir -p "$out"
 out=$(cd "$out" && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
-git -C "$root" archive "$base" icf_warp_adaptive/icf_warp | tar -x -C "$tmp"
-git -C "$root" rev-parse "$base" HEAD > "$out/revisions.txt"
+if [[ "$ppo_only" == 1 ]]; then
+    git -C "$root" rev-parse HEAD HEAD > "$out/revisions.txt"
+else
+    git -C "$root" archive "$base" icf_warp_adaptive/icf_warp | tar -x -C "$tmp"
+    git -C "$root" rev-parse "$base" HEAD > "$out/revisions.txt"
+fi
 for version in before after; do
-    if [[ "$version" == before ]]; then
+    export CENIC_PPO_SHARE=1
+    if [[ "$version" == before ]]; then export CENIC_PPO_SHARE=0; fi
+    if [[ "$version" == before && "$ppo_only" != 1 ]]; then
         export ICF_WARP_PATH="$tmp/icf_warp_adaptive" CENIC_FAST_PPO=0 CENIC_TREE_CONSTANTS=0
     else
         export ICF_WARP_PATH="$root/icf_warp_adaptive" CENIC_FAST_PPO=1 CENIC_TREE_CONSTANTS=1
@@ -36,7 +45,7 @@ for version in before after; do
         --run_name "bench-icf-$version-$n-s$seed" --logger tensorboard --viz none \
         2>&1 | tee "$out/$version.log"
 done
-"$VIRTUAL_ENV/bin/python" - "$out" <<'PY'
+"$VIRTUAL_ENV/bin/python" - "$out" "$ppo_only" <<'PY'
 import json, sys
 from pathlib import Path
 from statistics import mean
@@ -45,11 +54,14 @@ out = Path(sys.argv[1])
 a, b = [json.loads((out / f"{v}.json").read_text()) for v in ("before","after")]
 for key in ("worlds", "iterations", "steps_per_env", "task", "device", "transitions"):
     assert a[key] == b[key], key
-assert not a["fast_ppo"] and b["fast_ppo"]
+assert a["fast_ppo"] == (sys.argv[2] == "1") and b["fast_ppo"]
+assert not a["shared_actor"] and b["shared_actor"], "Check PPO patch installation and actor eligibility."
 for name, report in zip(("Before","After"), (a,b)):
     print(name, round(report["transitions_per_s"],1), "transitions/s")
     for field in ("rollout_ms","gae_ms","update_ms"):
         print(field, round(mean(x[field] for x in report["samples"]),2))
+print("PPO update speedup", round(sum(x["update_ms"] for x in a["samples"]) /
+                                   sum(x["update_ms"] for x in b["samples"]), 3), "x")
 print("Overall speedup",round(a["wall_s"]/b["wall_s"],3), "x")
 print("Results in", out)
 PY

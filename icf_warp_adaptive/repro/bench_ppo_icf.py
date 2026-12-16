@@ -138,7 +138,7 @@ def digest(data):
                 visit(item)
         elif torch.is_tensor(x):
             assert torch.isfinite(x).all()
-            h.update(x.detach().numpy().tobytes())
+            h.update(x.detach().cpu().numpy().tobytes())
         else:
             h.update(repr(x).encode())
 
@@ -159,6 +159,8 @@ def main(a):
     if hasattr(runner.alg, "_cenic_fast_ppo") and not a.standard_ppo:
         runner.alg._cenic_fast_ppo = True
         runner.logger._cenic_batch_episodes = True
+    if a.no_share:
+        runner.alg._cenic_share_actor = False
     output = runner.alg.actor.mlp[-1]
     with torch.no_grad():
         output.weight.zero_()
@@ -186,7 +188,16 @@ def main(a):
 
     def learn(*args, **kwargs):
         times["update"] = time.perf_counter()
-        return update(*args, **kwargs)
+        # Limit the thread experiment to PPO. Leave simulation, inference,
+        # advantage reductions and RNG seeding on the original thread count.
+        try:
+            if a.update_threads != 1:
+                torch.set_num_threads(a.update_threads)
+            return update(*args, **kwargs)
+        finally:
+            if a.update_threads != 1:
+                torch.set_num_threads(1)
+            times["update_end"] = time.perf_counter()
 
     def finish(**kwargs):
         log(**kwargs)
@@ -199,7 +210,7 @@ def main(a):
                 "env_ms": env.env_time * 1000,
                 "rollout_ms": (times["returns"] - times["start"]) * 1000,
                 "gae_ms": (times["update"] - times["returns"]) * 1000,
-                "update_ms": (end - times["update"]) * 1000,
+                "update_ms": (times["update_end"] - times["update"]) * 1000,
                 "total_ms": (end - times["start"]) * 1000,
                 "lr": kwargs["learning_rate"],
                 "loss": kwargs["loss_dict"],
@@ -227,6 +238,7 @@ def main(a):
         **vars(a),
         samples=samples,
         fast_ppo=getattr(runner.alg, "_cenic_fast_ppo", False),
+        shared_actor=getattr(runner.alg, "_cenic_used_shared_actor", False),
         status=stats,
         learner_sha256=digest(runner.alg.save()),
         simulation_sha256=digest(
@@ -255,7 +267,9 @@ if __name__ == "__main__":
     p.add_argument("--hz", type=int, default=450)
     p.add_argument("--standard-ppo", action="store_true", help="Disable the optional CENIC PPO optimizations")
     p.add_argument("--log-dir", help="Enable TensorBoard, checkpoints and wall-clock profile.json")
+    p.add_argument("--update-threads", type=int, default=1, help="Intra-op workers only during PPO.update")
+    p.add_argument("--no-share", action="store_true", help="Keep the previous two-forward PPO path for comparison")
     args = p.parse_args()
-    if min(args.worlds, args.hz, args.iterations, args.capacity) <= 0 or args.warmup < 0:
+    if min(args.worlds, args.hz, args.iterations, args.capacity, args.update_threads) <= 0 or args.warmup < 0:
         p.error("Sizes and rates must be positive, and warmup must be nonnegative.")
     main(args)

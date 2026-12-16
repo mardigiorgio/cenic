@@ -28,6 +28,10 @@ def configure_ppo(runner, task: str) -> None:
             raise RuntimeError(msg)
         warnings.warn(msg, stacklevel=2)
         return
+    share = os.environ.get("CENIC_PPO_SHARE", "1") == "1"
+    if share and not hasattr(runner.alg, "_cenic_share_actor"):
+        warnings.warn("Run bash install/apply_ppo_perf.sh to enable actor reuse.", stacklevel=2)
+    runner.alg._cenic_share_actor = share
     runner.alg._cenic_fast_ppo = True
     runner.logger._cenic_batch_episodes = True
 
@@ -126,6 +130,7 @@ def profile_ppo(runner, task: str, path: str):
         "wall_s": end - start,
         "transitions_per_s": transitions / (end - start),
         "fast_ppo": getattr(alg, "_cenic_fast_ppo", False),
+        "shared_actor": getattr(alg, "_cenic_used_shared_actor", False),
         "samples": samples,
     }
     dest = Path(path)
