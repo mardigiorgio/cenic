@@ -7,7 +7,7 @@
 whether the end effector then backs away from the mug, how far, whether the arm goes
 still, and whether the mug leaves the goal again. Kitless (state policy).
 
-  ~/Documents/code/icra2027/.venv/bin/python scripts/probes/probe_slide_arrival.py \\
+  ../.venv/bin/python scripts/probes/probe_slide_arrival.py \\
       --load_run 2026-09-05_22-26-12_icf-adaptive-slide-s42 --checkpoint model_999.pt \\
       --solver icf-adaptive physics=newton
 """

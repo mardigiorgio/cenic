@@ -12,7 +12,7 @@ on alone with the rest nominal: action delay, first-order lag, servo gains, tabl
 mug friction, mug mass, mug spawn offset. Prints the success fraction (mug within 5 cm of
 the goal, upright, held 30 steps at some point) per cell.
 
-  ~/Documents/code/icra2027/.venv/bin/python scripts/probes/probe_teacher_dr_sweep.py \\
+  ../.venv/bin/python scripts/probes/probe_teacher_dr_sweep.py \\
       --load_run <run> --checkpoint model_2499.pt physics=newton
 """
 

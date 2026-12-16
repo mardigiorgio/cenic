@@ -5,7 +5,7 @@
          num_threads = min(num_cpu_cores, self.config.get("limit_cpu_threads"))
          # set env variables to limit threads
 -        os.environ["PXR_WORK_THREAD_LIMIT"] = str(num_threads)
-+        # icra2027 patch: a caller's own PXR_WORK_THREAD_LIMIT wins (see omni.usd.config).
++        # install/patches/kit_simulation_app_thread_limit.patch: a caller's own PXR_WORK_THREAD_LIMIT wins.
 +        os.environ.setdefault("PXR_WORK_THREAD_LIMIT", str(num_threads))
          os.environ["OPENBLAS_NUM_THREADS"] = str(num_threads)
          # pass to kit args

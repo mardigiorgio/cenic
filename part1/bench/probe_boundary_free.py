@@ -3,9 +3,9 @@ icf-adaptive. Manual capture: warm-up is a 10 ms eager march (module
 loads only), each variant is then captured once (capture cost is
 independent of boundary length: the march body records once inside the
 conditional while) and the timed pass replays graphs only."""
-import sys, time
+import pathlib, sys, time
 import warp as wp
-sys.path.insert(0, "/home/mdigiorgio/Documents/code/icra2027")
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))  # the repository root holds part1
 from part1.bench.four_arms import _icf, _icf_params, K_INIT, NEWTON_KAPPA, NEWTON_TOL_FLOOR, DT_INNER_MIN, build_model
 from part1.scenes.cenic_scenes import SCENES
 import newton

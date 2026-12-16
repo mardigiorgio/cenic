@@ -10,8 +10,8 @@ iterations, wide on metrics), plus summary.csv with one row per run: final
 values, discovery iterations, run state. Run names are parsed for the arm
 (K1/K2/K4/adaptive) and seed.
 
-  ~/Documents/code/icra2027/.venv/bin/python scripts/experiments/export_campaign_csv.py \
-      --wave hull16-v3 --tasks slide lift --out ~/Documents/code/icra2027/part2/results/campaign_2026-09-05_v3
+  ../.venv/bin/python scripts/experiments/export_campaign_csv.py \
+      --wave hull16-v3 --tasks slide lift --out ../part2/results/campaign_2026-09-05_v3
 """
 
 from __future__ import annotations

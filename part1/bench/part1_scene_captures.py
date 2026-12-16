@@ -8,7 +8,7 @@ no-overlap lattice), captured at t = 0 and after settling under ICF
 error control at eps = 1e-3, plus the stiffness sphere. Side-by-side
 pairs are joined by raw pixel paste (no plotting library draws a scene).
 
-    VIRTUAL_ENV=~/Documents/code/icra2027/.venv PYTHONPATH=$PWD \
+    VIRTUAL_ENV=$PWD/.venv PYTHONPATH=$PWD \
       .venv/bin/python part1/bench/part1_scene_captures.py
 """
 

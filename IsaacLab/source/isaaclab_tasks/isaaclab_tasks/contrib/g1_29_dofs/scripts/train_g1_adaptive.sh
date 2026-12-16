@@ -7,7 +7,7 @@
 # Stage-resumable: rerun the same command to continue (RUN_TAG r1 resumes the
 # existing partial teacher checkpoint).
 #
-# Launch (from ~/Documents/code):
+# Launch (from the repository root):
 #   nohup bash IsaacLab/source/isaaclab_tasks/isaaclab_tasks/contrib/g1_29_dofs/scripts/train_g1_adaptive.sh > runlogs/g1_adaptive.out 2>&1 &
 set -uo pipefail
 RUN_TAG=${RUN_TAG:-r1}

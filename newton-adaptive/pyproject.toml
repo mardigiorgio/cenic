@@ -106,7 +106,7 @@ torch-cu13 = [
     "torch>=2.10.0",    # CUDA 13 PyTorch
 ]
 
-# RL training stack for the CENIC-vs-fixed locomotion workflow (scripts/rl).
+# RL training stack for standalone-Newton locomotion studies.
 # Train on a CUDA box: install torch from the cu12 index first, then `uv sync --extra rl`.
 rl = [
     "newton[torch-cu12]",                                                   # torch (cu12) + sim + examples

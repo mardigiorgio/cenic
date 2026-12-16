@@ -14,7 +14,7 @@ units, i.e. func x weight, the manager's dt factor removed) and averaged per out
 (task_complete / tree_toppled / time_out / robot_abnormal). Kitless. Run with
 S2R_RAMPS_DONE=1 to audit the economy at full penalty weights.
 
-  S2R_RAMPS_DONE=1 ~/Documents/code/icra2027/.venv/bin/python scripts/probes/probe_hang_reward_budget.py \\
+  S2R_RAMPS_DONE=1 ../.venv/bin/python scripts/probes/probe_hang_reward_budget.py \\
       --load_run 2026-09-11_06-05-08_s2r-teacher-tree-icf-adaptive-s42 --checkpoint model_1798.pt physics=newton \\
       env.sim.dt=0.011111111111111112 env.decimation=3 env.sim.render_interval=3
 """

@@ -18,7 +18,7 @@ Clips go to ``<out>/w<world>_<angle>.mp4``; telemetry to
 labelled clips. No policy is trained or updated here.
 
 USAGE (single line, from the IsaacLab root)
-  ~/Documents/code/icra2027/.venv/bin/python scripts/probes/record_fixed_step_artifacts.py --run_dir logs/rsl_rl/trossen_mug_lift/<run> --task IsaacContrib-Lift-Mug-Trossen-v0 --out <dir>
+  ../.venv/bin/python scripts/probes/record_fixed_step_artifacts.py --run_dir logs/rsl_rl/trossen_mug_lift/<run> --task IsaacContrib-Lift-Mug-Trossen-v0 --out <dir>
 """
 
 from __future__ import annotations

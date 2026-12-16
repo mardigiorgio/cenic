@@ -13,7 +13,7 @@ velocity, the finger-table and finger-mug contact forces over the preceding step
 phase (mug moved or not), the raw action magnitude, and the env's delay, lag and gain
 draws; then prints the breakdown against the envs that did not trip.
 
-  ~/Documents/code/icra2027/.venv/bin/python scripts/probes/probe_robot_abnormal.py \\
+  ../.venv/bin/python scripts/probes/probe_robot_abnormal.py \\
       --load_run <vision distill run> --checkpoint model_100.pt --num_envs 64 --episodes 2
 """
 

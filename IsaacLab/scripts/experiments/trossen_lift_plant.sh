@@ -18,7 +18,7 @@
 # Run folders land under logs/rsl_rl/trossen_mug_lift/.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-export VIRTUAL_ENV="${VIRTUAL_ENV:-$HOME/Documents/code/icra2027/.venv}"
+export VIRTUAL_ENV="${VIRTUAL_ENV:-$PWD/../.venv}"
 export TROSSEN_RAILS=1 PXR_WORK_THREAD_LIMIT=1 ICF_MAX_RIGID_CONTACT=1024
 SOLVER=${SOLVER:-icf-adaptive}; SEED=${SEED:-42}; NUM_ENVS=${NUM_ENVS:-2048}; ITERS=${ITERS:-1000}
 WANDB_PROJECT=${WANDB_PROJECT:-hardware-experiments}

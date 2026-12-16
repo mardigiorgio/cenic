@@ -14,15 +14,15 @@
 # continues the same W&B run when the local wandb files identify it. FRESH=1 retrains
 # interrupted runs from iteration 0 instead. ALWAYS launch detached so an SSH drop
 # cannot kill it:
-#   nohup bash IsaacLab/source/isaaclab_tasks/isaaclab_tasks/contrib/g1_29_dofs/scripts/sweep.sh > runlogs/sweep.out 2>&1 &   (from ~/Documents/code)
+#   nohup bash IsaacLab/source/isaaclab_tasks/isaaclab_tasks/contrib/g1_29_dofs/scripts/sweep.sh > runlogs/sweep.out 2>&1 &   (from the repository root)
 #
 # Every run uses the task's stock config (num_envs, iterations, PPO params) untouched.
 # Knobs (env vars): SEEDS, TASKS, SOLVERS, DEFER_TASKS, FINISH_NOW_TASKS, RUN_TAG,
 # PROJECT, SKIP_UPDATE=1, FRESH=1, WANDB_MODE=offline.
 set -uo pipefail
 
-CODE_DIR=${CODE_DIR:-$HOME/Documents/code}
-RUBATO_DIR=${RUBATO_DIR:-$CODE_DIR/icra2027}
+CODE_DIR=${CODE_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../../../../.." && pwd)}
+RUBATO_DIR=${RUBATO_DIR:-$CODE_DIR}
 ISAACLAB_DIR=${ISAACLAB_DIR:-$CODE_DIR/IsaacLab}
 NEWTON_DIR=${NEWTON_DIR:-$CODE_DIR/newton-adaptive}
 

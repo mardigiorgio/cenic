@@ -12,7 +12,7 @@ attached if the task has none; per-step visual re-draws off), and writes an MP4:
 camera's full frame with the student's crop box
 drawn, and beside it the student's cropped view scaled up.
 
-  PXR_WORK_THREAD_LIMIT=1 ~/Documents/code/icra2027/.venv/bin/python scripts/probes/probe_playback_rig_log.py \\
+  PXR_WORK_THREAD_LIMIT=1 ../.venv/bin/python scripts/probes/probe_playback_rig_log.py \\
       --csv to_rig/irl/trial_2026-09-11_17-48-43_io.csv --out /tmp/playback.mp4
 """
 

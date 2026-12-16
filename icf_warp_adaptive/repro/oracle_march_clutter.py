@@ -9,13 +9,12 @@ Baseline, frozen 2026-09-02 on the untouched tree at 04eabc9:
   joint_q   49efe51e6258ba54     joint_qd  c84f691c5248de84
   accepted 11503  rejected 6540  floor 0  solve_fail 0  march_iters 331
 
-    VIRTUAL_ENV=~/Documents/code/icra2027/.venv \
-      ~/Documents/code/icra2027/.venv/bin/python repro/oracle_march_clutter.py
+    VIRTUAL_ENV=$PWD/../.venv ../.venv/bin/python repro/oracle_march_clutter.py
 """
-import hashlib, sys
+import hashlib, pathlib, sys
 import numpy as np
 import warp as wp
-sys.path.insert(0, "/home/mdigiorgio/Documents/code/icra2027")
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))  # the repository root holds part1
 from part1.bench.four_arms import build_model, make_arm
 
 N = 64

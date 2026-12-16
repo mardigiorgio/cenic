@@ -13,7 +13,7 @@ upstream order and attaches a TiledCamera to one of the vendor's D405 camera
 prims, then steps the Newton-backed env with random actions and reports render
 cost and whether the depth image follows the arm.
 
-  ~/Documents/code/icra2027/.venv/bin/python scripts/probes/probe_tiled_depth_kitfirst.py \
+  ../.venv/bin/python scripts/probes/probe_tiled_depth_kitfirst.py \
       --num_envs 4 --steps 30 --camera cam_high_link/cam_high_color_frame/cam_high --out /tmp/depth
 """
 

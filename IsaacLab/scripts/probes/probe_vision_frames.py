@@ -5,7 +5,7 @@
 
 """Dump one RGB frame per rig camera from a vision env (Kit first), for eyeballing.
 
-  ~/Documents/code/icra2027/.venv/bin/python scripts/probes/probe_vision_frames.py \
+  ../.venv/bin/python scripts/probes/probe_vision_frames.py \
       --task IsaacContrib-Slide-Mug-Trossen-DistillVision-v0 --num_envs 4 --steps 20 --out /tmp/frames
 """
 

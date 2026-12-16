@@ -31,7 +31,7 @@ LOGS=logs/rsl_rl/trossen_mug_lift
 for v in $(env | grep -oE "^(S2R_|RSL_|ICF_HC)[A-Z0-9_]*"); do unset "$v"; done
 say() { echo "$(date +%H:%M:%S) $*" | tee -a "$O/progress.txt"; }
 last_ckpt() { ls "$1" | grep -E '^model_[0-9]+\.pt$' | sort -V | tail -1; }
-hung_of() { "${VIRTUAL_ENV:-$HOME/Documents/code/icra2027/.venv}/bin/python" -c "import json,sys; print(json.load(open(sys.argv[1]))['levels']['pre-grasp']['hung'])" "$1"; }
+hung_of() { "${VIRTUAL_ENV:-$PWD/../.venv}/bin/python" -c "import json,sys; print(json.load(open(sys.argv[1]))['levels']['pre-grasp']['hung'])" "$1"; }
 
 student() { # task, teacher <run>/<ckpt>: distill, evaluate, export; each part once
   local task=$1 teacher=$2 starts=$3

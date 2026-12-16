@@ -43,14 +43,11 @@ import trimesh
 
 from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics, Vt
 
-# The banked TRI source next to this script first; the historical stash paths
-# stay as fallbacks for machines that still carry them.
-_LBM_MUG_DIRS = [os.path.join(os.path.dirname(os.path.abspath(__file__)), "lbm_src")] + [
-    os.path.expanduser(f"~/Documents/{d}")
-    for d in (
-        "research/newton-adaptive/scripts/assets/lbm/mugs/assets",
-        "code/newton-adaptive/scripts/assets/lbm/mugs/assets",
-    )
+# The banked TRI source next to this script first, then the LBM asset stash in the Newton fork.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_LBM_MUG_DIRS = [
+    os.path.join(_HERE, "lbm_src"),
+    os.path.join(_HERE, *([".."] * 7), "newton-adaptive/scripts/assets/lbm/mugs/assets"),
 ]
 
 MUG_GLTF_NAME = "mug_inomata_white_mesh_collision.gltf"

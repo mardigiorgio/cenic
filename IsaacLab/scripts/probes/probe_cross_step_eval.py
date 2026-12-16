@@ -11,7 +11,7 @@ collapses when its own physics is replaced by a finer or error-controlled one wa
 the discretization it was trained in. One (policy, world) cell per process; a driver loop
 runs the matrix.
 
-  ~/Documents/code/icra2027/.venv/bin/python scripts/probes/probe_cross_step_eval.py \\
+  ../.venv/bin/python scripts/probes/probe_cross_step_eval.py \\
       --task IsaacContrib-Lift-Mug-Trossen-v0 --load_run <run> --checkpoint model_999.pt \\
       --world K1|K2|K4|cenic --episodes 96 --num_envs 32 --out <json>
 

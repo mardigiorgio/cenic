@@ -11,7 +11,7 @@ different S2R_STUDENT_RES / S2R_RENDER_SCALE / S2R_VISUAL_ENVS_PER_STEP settings
 a resolution or a re-draw rate before a distillation pays for it.
 
   PXR_WORK_THREAD_LIMIT=1 S2R_STUDENT_RES=128x96 S2R_RENDER_SCALE=4 \\
-      ~/Documents/code/icra2027/.venv/bin/python scripts/probes/probe_vision_step_cost.py --num_envs 256
+      ../.venv/bin/python scripts/probes/probe_vision_step_cost.py --num_envs 256
 """
 
 from __future__ import annotations

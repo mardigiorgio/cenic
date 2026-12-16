@@ -14,7 +14,7 @@ if [ -n "$WAIT_PID" ]; then
   while kill -0 "$WAIT_PID" 2>/dev/null; do sleep 60; done
   echo "[mj $(date '+%m-%d %H:%M:%S')] pid $WAIT_PID gone, starting the MuJoCo arms"
 fi
-export CAMPAIGN_LOG_DIR=${CAMPAIGN_LOG_DIR:-$HOME/Documents/code/icra2027/runlogs/campaign_2026-09-05_restart}
+export CAMPAIGN_LOG_DIR=${CAMPAIGN_LOG_DIR:-$PWD/../runlogs/campaign_2026-09-05_restart}
 export CAMPAIGN_WAVE=${CAMPAIGN_WAVE:-hull16-v3}
 export CAMPAIGN_TASKS=${CAMPAIGN_TASKS:-slide lift plate tree}
 export SKIP_MUJOCO=0

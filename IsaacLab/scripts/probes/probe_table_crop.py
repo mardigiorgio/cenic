@@ -17,7 +17,7 @@ feeds the sim's raw frames through the deploy runtime's image path and compares 
 observation term's output (augmentation off): the crop is one function on both sides
 of the contract or this fails.
 
-  PXR_WORK_THREAD_LIMIT=1 ~/Documents/code/icra2027/.venv/bin/python scripts/probes/probe_table_crop.py --out /tmp/crop
+  PXR_WORK_THREAD_LIMIT=1 ../.venv/bin/python scripts/probes/probe_table_crop.py --out /tmp/crop
 """
 
 from __future__ import annotations

@@ -10,7 +10,7 @@ The training videos are the viewer's wide shot. This runs the deterministic teac
 few envs in its own world and records env 0 through the chosen rig camera at 640 x 480,
 so the push itself (contact point, mug rotation, where it stalls) can be seen.
 
-  PXR_WORK_THREAD_LIMIT=1 ~/Documents/code/icra2027/.venv/bin/python scripts/probes/probe_record_teacher.py \\
+  PXR_WORK_THREAD_LIMIT=1 ../.venv/bin/python scripts/probes/probe_record_teacher.py \\
       --load_run <run> --checkpoint model_2499.pt --out /tmp/teacher.mp4 physics=newton
 """
 

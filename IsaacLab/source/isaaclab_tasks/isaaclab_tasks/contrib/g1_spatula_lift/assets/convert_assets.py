@@ -45,11 +45,13 @@ import trimesh
 
 from pxr import Gf, Usd, UsdGeom, UsdPhysics
 
-# the newton-adaptive checkout lives under ~/Documents/code on some machines
-# and ~/Documents/research on others
+# the LBM asset stash sits in the Newton fork, beside IsaacLab in this repository
 _LBM_SPATULA_DIRS = [
-    os.path.expanduser(f"~/Documents/{d}/newton-adaptive/scripts/assets/lbm/spatulas/assets")
-    for d in ("code", "research")
+    os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        *([".."] * 7),
+        "newton-adaptive/scripts/assets/lbm/spatulas/assets",
+    )
 ]
 
 

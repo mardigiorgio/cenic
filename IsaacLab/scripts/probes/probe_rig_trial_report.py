@@ -13,7 +13,7 @@ replay of the exported policy on the logged observations with the velocity input
 which says whether any dither is a feedback loop through the velocity reading. Writes a
 figure of every joint. No sim needed.
 
-  ~/Documents/code/icra2027/.venv/bin/python scripts/probes/probe_rig_trial_report.py \\
+  ../.venv/bin/python scripts/probes/probe_rig_trial_report.py \\
       --csv trial_..._io.csv --export to_rig/reach_test --fig report.png
 """
 

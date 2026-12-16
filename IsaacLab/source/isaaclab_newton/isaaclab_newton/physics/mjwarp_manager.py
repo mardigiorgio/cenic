@@ -455,9 +455,8 @@ class NewtonMJWarpManager(NewtonManager):
         _env = os.environ.get
         if backend == "icf":
             # icf_warp has no installable package; add its checkout to sys.path.
-            # Layout contract: icf_warp_adaptive is a sibling of this IsaacLab
-            # checkout (install/install.sh clones it there); ICF_WARP_PATH
-            # overrides for other layouts.
+            # Layout contract: icf_warp_adaptive sits beside IsaacLab in this
+            # repository; ICF_WARP_PATH overrides for other layouts.
             import pathlib as _pathlib
             import sys as _sys
 
@@ -467,9 +466,8 @@ class NewtonMJWarpManager(NewtonManager):
             if not os.path.isdir(os.path.join(_icf_root, "icf_warp")):
                 raise ImportError(
                     f"--solver {'icf-adaptive' if adaptive else 'icf'} needs the icf_warp_adaptive checkout: "
-                    f"{_icf_root!r} has no icf_warp package. Clone "
-                    "https://github.com/mardigiorgio/icf_warp_adaptive.git next to IsaacLab "
-                    "(branch perf/contact-solve) or export ICF_WARP_PATH."
+                    f"{_icf_root!r} has no icf_warp package. It ships beside IsaacLab in this "
+                    "repository; export ICF_WARP_PATH to use a checkout elsewhere."
                 )
             if _icf_root not in _sys.path:
                 _sys.path.insert(0, _icf_root)

@@ -17,11 +17,11 @@
 # interrupted ones from the newest checkpoint, capped to the stock budget.
 # Waits for any running train_g1_walking.sh baseline to release the GPU
 # (SKIP_WAIT=1 bypasses). ALWAYS launch detached:
-#   nohup bash IsaacLab/source/isaaclab_tasks/isaaclab_tasks/contrib/g1_29_dofs/scripts/train_g1_v1_pipeline.sh > runlogs/g1_v1_pipeline.out 2>&1 &   (from ~/Documents/code)
+#   nohup bash IsaacLab/source/isaaclab_tasks/isaaclab_tasks/contrib/g1_29_dofs/scripts/train_g1_v1_pipeline.sh > runlogs/g1_v1_pipeline.out 2>&1 &   (from the repository root)
 set -uo pipefail
 
-CODE_DIR=${CODE_DIR:-$HOME/Documents/code}
-RUBATO_DIR=${RUBATO_DIR:-$CODE_DIR/icra2027}
+CODE_DIR=${CODE_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../../../../.." && pwd)}
+RUBATO_DIR=${RUBATO_DIR:-$CODE_DIR}
 ISAACLAB_DIR=${ISAACLAB_DIR:-$CODE_DIR/IsaacLab}
 
 PROJECT=${PROJECT:-g1-walking-policy}

@@ -18,7 +18,7 @@ Pure config, no GPU. Asserts the deployment placement contract:
    protocol the launched runs were audited under).
 
 Run from the IsaacLab root:
-    CUDA_VISIBLE_DEVICES= ~/Documents/code/icra2027/.venv/bin/python \
+    CUDA_VISIBLE_DEVICES= ../.venv/bin/python \
         scripts/probes/probe_s2r_setup.py
 """
 

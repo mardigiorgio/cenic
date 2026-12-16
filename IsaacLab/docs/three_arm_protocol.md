@@ -1,7 +1,7 @@
 # Three-arm protocol: fixed MuJoCo vs fixed ICF vs adaptive ICF
 
 Task: `IsaacContrib-Lift-Spatula-Trossen-v0` (Trossen Stationary AI rig, LBM Inomata
-mug, lift by the body). Launcher: `run_three_arm.sh`. Calibration probe:
+mug, lift by the body). Launcher: `scripts/experiments/three_arm.sh`. Calibration probe:
 `scripts/probes/probe_contact_compliance.py`.
 
 | arm | `--solver` | solver |
@@ -91,7 +91,7 @@ penetration 3.3%), **AC2 PASS** (same contact count), **AC4 REPORTED-FAIL**
 Reproduce:
 
 ```
-export VIRTUAL_ENV=$HOME/Documents/code/IsaacLabRubato/.venv
+export VIRTUAL_ENV=$PWD/../.venv
 ./isaaclab.sh -p scripts/probes/probe_contact_compliance.py --arm mujoco --num_envs 16 --steps 300 --tail 150 --settle_win 60 --viz none --out /tmp/cal_mujoco.json
 ICF_CONTACT_STIFFNESS=289.2 ICF_MAX_RIGID_CONTACT=512 ./isaaclab.sh -p scripts/probes/probe_contact_compliance.py --arm icf --num_envs 16 --steps 300 --tail 150 --settle_win 60 --viz none --out /tmp/cal_icf.json
 ./isaaclab.sh -p scripts/probes/probe_contact_compliance.py --verdict /tmp/cal_mujoco.json /tmp/cal_icf.json
@@ -317,7 +317,7 @@ N >= 3 seeds per arm; one seed cannot support "trains vs does not train".
    `NEWTON_ADAPTIVE_MAX_SUBSTEPS`), not task-config fields. They are read **once,
    above the fixed/adaptive split**, so both ICF arms provably get the same
    `IcfParams` object within a process — but a different shell can still give arm 2
-   and arm 3 different physics across processes. `run_three_arm.sh` exists to make
+   and arm 3 different physics across processes. `scripts/experiments/three_arm.sh` exists to make
    that impossible in practice; moving them onto `MJWarpSolverCfg` would make it
    impossible in principle.
 8. **MDP parity between the ICF arms is approximate, not exact.** Arm 3 latches

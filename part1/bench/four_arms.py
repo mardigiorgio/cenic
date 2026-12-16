@@ -180,7 +180,10 @@ def _icf():
         import os
         import sys
 
-        root = os.path.expanduser(os.environ.get("ICF_WARP_PATH", "~/Documents/code/icf_warp_adaptive"))
+        here = os.path.dirname(os.path.abspath(__file__))
+        root = os.path.expanduser(
+            os.environ.get("ICF_WARP_PATH", os.path.join(here, "..", "..", "icf_warp_adaptive"))
+        )
         sys.path.insert(0, root)
         import icf_warp
     return icf_warp

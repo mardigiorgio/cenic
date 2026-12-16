@@ -104,7 +104,7 @@ parser.add_argument(
     ),
 )
 parser.add_argument(
-    "--out_json", type=str, default="/home/mdigiorgio/Documents/code/runlogs/tree_2026-11-16/hang_held_starts.json"
+    "--out_json", type=str, default="../runlogs/tree_2026-11-16/hang_held_starts.json"
 )
 parser.add_argument("--report", type=str, default="", help="full measurement record (JSON)")
 parser.add_argument("--verify_json", type=str, default="", help="re-verify a saved start file only")

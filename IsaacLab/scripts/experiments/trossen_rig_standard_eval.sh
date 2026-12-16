@@ -22,7 +22,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 export OMNI_KIT_ACCEPT_EULA=YES
-export VIRTUAL_ENV="${VIRTUAL_ENV:-$HOME/Documents/code/icra2027/.venv}"
+export VIRTUAL_ENV="${VIRTUAL_ENV:-$PWD/../.venv}"
 export TROSSEN_RAILS=1 PXR_WORK_THREAD_LIMIT=1 ICF_MAX_RIGID_CONTACT=1024
 export S2R_CMD_VEL_CAP="${S2R_CMD_VEL_CAP:-1.0}" S2R_CMD_ACC_CAP="${S2R_CMD_ACC_CAP:-4.0}" S2R_GRIP_BINARY="${S2R_GRIP_BINARY:-1}"
 # no viewer, the task's schedules at their start, no relative actions: values left in the shell must not reach the config

@@ -6,7 +6,7 @@
 #   setsid nohup bash part1/bench/run_regen_chain.sh > runlogs/regen_chain.log 2>&1 &
 set -u
 cd "$(dirname "$0")/../.."
-export VIRTUAL_ENV="$HOME/Documents/code/icra2027/.venv"
+export VIRTUAL_ENV="$PWD/.venv"
 export PYTHONPATH="$PWD"
 PY=.venv/bin/python
 log() { echo "[chain $(date '+%m-%d %H:%M:%S')] $*"; }

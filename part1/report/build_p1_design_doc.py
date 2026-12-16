@@ -8,8 +8,9 @@ import os
 from docx import Document
 from docx.shared import Inches
 
-FIG = os.path.expanduser("~/Documents/code/icra2027/part1/bench/results/figures")
-OUT = os.path.expanduser("~/Documents/code/icra2027/part1/bench/results/P1_core_experiments.docx")
+_RESULTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bench", "results")
+FIG = os.path.join(_RESULTS, "figures")
+OUT = os.path.join(_RESULTS, "P1_core_experiments.docx")
 
 H1 = "91c8394"
 H0 = "91c8394"

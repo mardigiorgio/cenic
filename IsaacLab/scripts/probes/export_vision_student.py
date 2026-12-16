@@ -13,7 +13,7 @@ while feeding the same raw camera frames and joint readings through
 sim policy's step by step. Augmentation, observation noise and the action delay are
 switched off for the comparison (the rig supplies the real versions). Kit first.
 
-  ~/Documents/code/icra2027/.venv/bin/python scripts/probes/export_vision_student.py \\
+  ../.venv/bin/python scripts/probes/export_vision_student.py \\
       --task IsaacContrib-Slide-Mug-Trossen-DistillVision-v0 --load_run <run> --checkpoint model_1699.pt \\
       --out logs/deploy/slide_student
 """

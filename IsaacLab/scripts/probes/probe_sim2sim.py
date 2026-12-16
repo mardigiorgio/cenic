@@ -7,7 +7,7 @@
 count episode outcomes by termination term (task_complete, time_out, robot_abnormal,
 physics_diverged), optionally recording env 0 through the Newton visualizer. Kitless.
 
-  ~/Documents/code/icra2027/.venv/bin/python scripts/probes/probe_sim2sim.py \\
+  ../.venv/bin/python scripts/probes/probe_sim2sim.py \\
       --task IsaacContrib-MugHang-Trossen-v0 --load_run <run> --checkpoint model_1199.pt \\
       --solver mujoco --video --out /tmp/s2s physics=newton \\
       env.sim.dt=0.005555555555555556 env.decimation=6 env.sim.render_interval=6

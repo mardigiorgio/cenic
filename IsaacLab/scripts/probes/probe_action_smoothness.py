@@ -11,7 +11,7 @@ per control step, and reports the per-step change and the direction-flip rate pe
 plus the fraction of the action's power above 5 Hz. A sequence that flips direction on
 most steps will not play well on hardware whatever the dynamics do.
 
-  ~/Documents/code/icra2027/.venv/bin/python scripts/probes/probe_action_smoothness.py \\
+  ../.venv/bin/python scripts/probes/probe_action_smoothness.py \\
       --export to_rig/reach_test --label v3 physics=newton
 """
 

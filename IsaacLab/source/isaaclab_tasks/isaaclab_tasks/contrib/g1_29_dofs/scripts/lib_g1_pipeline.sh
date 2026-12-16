@@ -3,8 +3,8 @@
 # Callers set RUN_TAG and OTHER_SCRIPTS before sourcing, then call pipeline_one.
 set -uo pipefail
 
-CODE_DIR=${CODE_DIR:-$HOME/Documents/code}
-RUBATO_DIR=${RUBATO_DIR:-$CODE_DIR/icra2027}
+CODE_DIR=${CODE_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../../../../.." && pwd)}
+RUBATO_DIR=${RUBATO_DIR:-$CODE_DIR}
 ISAACLAB_DIR=${ISAACLAB_DIR:-$CODE_DIR/IsaacLab}
 
 PROJECT=${PROJECT:-g1-walking-policy}

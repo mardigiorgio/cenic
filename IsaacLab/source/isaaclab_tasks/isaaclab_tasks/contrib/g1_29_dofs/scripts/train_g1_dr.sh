@@ -12,7 +12,7 @@
 # Stage-resumable: rerun the same command to continue. RUN_TAG defaults to r2
 # (v1 DR runs live under r1 and are complete).
 #
-# Launch (from ~/Documents/code):
+# Launch (from the repository root):
 #   nohup bash IsaacLab/source/isaaclab_tasks/isaaclab_tasks/contrib/g1_29_dofs/scripts/train_g1_dr.sh > runlogs/g1_dr.out 2>&1 &
 set -uo pipefail
 RUN_TAG=${RUN_TAG:-r3}

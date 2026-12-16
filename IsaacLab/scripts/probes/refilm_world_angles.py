@@ -23,8 +23,8 @@ samples from that start to choose among.
 No policy is trained or updated here.
 
 USAGE (single line each, from the IsaacLab root)
-  ~/Documents/code/icra2027/.venv/bin/python scripts/probes/refilm_world_angles.py --mode sim --same_start 6 --run_dir logs/rsl_rl/trossen_mug_lift/<run> --task IsaacContrib-Lift-Mug-Trossen-v0 --out <dir>
-  ~/Documents/code/icra2027/.venv/bin/python scripts/probes/refilm_world_angles.py --mode render --states <dir>/states.npz --world 6 --run_dir logs/rsl_rl/trossen_mug_lift/<run> --task IsaacContrib-Lift-Mug-Trossen-v0 --out <dir>
+  ../.venv/bin/python scripts/probes/refilm_world_angles.py --mode sim --same_start 6 --run_dir logs/rsl_rl/trossen_mug_lift/<run> --task IsaacContrib-Lift-Mug-Trossen-v0 --out <dir>
+  ../.venv/bin/python scripts/probes/refilm_world_angles.py --mode render --states <dir>/states.npz --world 6 --run_dir logs/rsl_rl/trossen_mug_lift/<run> --task IsaacContrib-Lift-Mug-Trossen-v0 --out <dir>
 """
 
 from __future__ import annotations

@@ -50,7 +50,7 @@ TASK=${1:?slide|flip|tree}; STAGE=${2:?teacher|distill|finetune|all|distill-visi
 SOLVER=${SOLVER:-icf-adaptive}; SEED=${SEED:-42}; NUM_ENVS=${NUM_ENVS:-2048}; NUM_ENVS_VISION=${NUM_ENVS_VISION:-256}
 TEACHER_ITERS=${TEACHER_ITERS:-1000}; DISTILL_ITERS=${DISTILL_ITERS:-2000}; FINETUNE_ITERS=${FINETUNE_ITERS:-500}
 WANDB_PROJECT=${WANDB_PROJECT:-hardware-experiments}
-export VIRTUAL_ENV="${VIRTUAL_ENV:-$HOME/Documents/code/icra2027/.venv}"
+export VIRTUAL_ENV="${VIRTUAL_ENV:-$PWD/../.venv}"
 export TROSSEN_RAILS=1 PXR_WORK_THREAD_LIMIT=1 ICF_MAX_RIGID_CONTACT=1024
 case "$TASK" in
   slide) GYM=IsaacContrib-Slide-Mug-Trossen; LOGTREE=logs/rsl_rl/trossen_mug_lift; EXTRA="";;

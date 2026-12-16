@@ -99,13 +99,13 @@ reproduces the sim policy step by step (tolerance 1e-3).
 Common environment for every Isaac step on TOTL:
 
 ```
-export OMNI_KIT_ACCEPT_EULA=YES VIRTUAL_ENV=$HOME/Documents/code/icra2027/.venv TROSSEN_RAILS=1 PXR_WORK_THREAD_LIMIT=1 ICF_MAX_RIGID_CONTACT=1024 S2R_CMD_VEL_CAP=0.5 S2R_CMD_ACC_CAP=1.0
+export OMNI_KIT_ACCEPT_EULA=YES VIRTUAL_ENV=$PWD/../.venv TROSSEN_RAILS=1 PXR_WORK_THREAD_LIMIT=1 ICF_MAX_RIGID_CONTACT=1024 S2R_CMD_VEL_CAP=0.5 S2R_CMD_ACC_CAP=1.0
 ```
 
 Teacher, from scratch (about 3.5 s per iteration at 2048 envs without the viewer):
 
 ```
-cd ~/Documents/code/IsaacLab && S2R_LIFT_ANNEAL=100,700 ./isaaclab.sh -p scripts/reinforcement_learning/train.py --rl_library rsl_rl --task IsaacContrib-Lift-Mug-Trossen-Plant-v0 --num_envs 2048 --seed 42 --max_iterations 1000 --solver icf-adaptive physics=newton --run_name <name> --logger wandb --log_project_name hardware-experiments env.episode_length_s=10.0 < /dev/null
+cd IsaacLab && S2R_LIFT_ANNEAL=100,700 ./isaaclab.sh -p scripts/reinforcement_learning/train.py --rl_library rsl_rl --task IsaacContrib-Lift-Mug-Trossen-Plant-v0 --num_envs 2048 --seed 42 --max_iterations 1000 --solver icf-adaptive physics=newton --run_name <name> --logger wandb --log_project_name hardware-experiments env.episode_length_s=10.0 < /dev/null
 ```
 
 Student distillation, export (with contract check) and from-home eval run unattended after the teacher:
@@ -114,7 +114,7 @@ Student distillation, export (with contract check) and from-home eval run unatte
 Eval gate (from home, limiter on, real score on the mug):
 
 ```
-cd ~/Documents/code/IsaacLab && ./isaaclab.sh -p scripts/probes/probe_lift_rig_conditions.py --task IsaacContrib-Lift-Mug-Trossen-Plant-Distill-Play-v0 --checkpoint <student model.pt> --solver icf-adaptive --dump_traj <out.csv> physics=newton env.episode_length_s=10.0 < /dev/null
+cd IsaacLab && ./isaaclab.sh -p scripts/probes/probe_lift_rig_conditions.py --task IsaacContrib-Lift-Mug-Trossen-Plant-Distill-Play-v0 --checkpoint <student model.pt> --solver icf-adaptive --dump_traj <out.csv> physics=newton env.episode_length_s=10.0 < /dev/null
 ```
 
 Deploy (hand on the e-stop, object on its mark):

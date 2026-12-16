@@ -2,7 +2,7 @@
 from the task and agent cfgs as they are NOW, so the document cannot drift
 from the code. Emits markdown; convert with `markdown` and upload.
 
-  VIRTUAL_ENV=~/Documents/code/icra2027/.venv ~/Documents/code/icra2027/.venv/bin/python part2/build_p2_constants.py > part2/P2_constants_and_comparisons.md
+  VIRTUAL_ENV=$PWD/.venv .venv/bin/python part2/build_p2_constants.py > part2/P2_constants_and_comparisons.md
 """
 
 from __future__ import annotations
@@ -52,7 +52,7 @@ def main() -> None:
     import isaaclab_tasks  # noqa: F401
 
     sha = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True,
-                         cwd=os.path.expanduser("~/Documents/code/IsaacLab")).stdout.strip()
+                         cwd=os.path.dirname(os.path.abspath(__file__))).stdout.strip()
     out = []
     out.append("# Part 2 constants and comparisons (hyperparameters and run list)\n")
     out.append(f"Generated from IsaacLab develop {sha} by `part2/build_p2_constants.py`. Every value is read from the "

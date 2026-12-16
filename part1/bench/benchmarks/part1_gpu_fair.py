@@ -9,7 +9,7 @@ boundaries 0.2 -> 2.2 s (TIMED_S), captured-graph replay from the pristine
 start, one process per N. Appends rows to part1_gpu_fair_ladder.csv with
 the solver commit, so every row is re-runnable at its own code state.
 
-    ICF_MARCH_COMPACT=1 VIRTUAL_ENV=~/Documents/code/icra2027/.venv PYTHONPATH=$PWD \\
+    ICF_MARCH_COMPACT=1 VIRTUAL_ENV=$PWD/.venv PYTHONPATH=$PWD \\
       .venv/bin/python -m part1.bench.benchmarks.part1_gpu_fair --ns 1024 2048 4096 8192 16384
 """
 
@@ -31,7 +31,7 @@ TOL = 1e-3
 
 
 def _solver_commit() -> str:
-    d = os.path.expanduser("~/Documents/code/icf_warp_adaptive")
+    d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "icf_warp_adaptive")
     try:
         return subprocess.check_output(["git", "-C", d, "rev-parse", "--short", "HEAD"], text=True).strip()
     except Exception:

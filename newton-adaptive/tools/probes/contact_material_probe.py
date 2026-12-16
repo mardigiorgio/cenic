@@ -24,7 +24,7 @@ combines friction by its own rule.
 
 Run (single line, from the newton-adaptive repo root):
 
-    VIRTUAL_ENV=$HOME/Documents/code/IsaacLabRubato/.venv $HOME/Documents/code/IsaacLabRubato/.venv/bin/python tools/probes/contact_material_probe.py
+    VIRTUAL_ENV=$PWD/../.venv $PWD/../.venv/bin/python tools/probes/contact_material_probe.py
 """
 
 from __future__ import annotations

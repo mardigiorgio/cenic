@@ -8,7 +8,7 @@
 Downloads the ``lbm_eval_models`` wheel (a zip, ~823 MB, MIT/Apache-2.0) from
 the lbm_eval GitHub release and extracts only the Thimma natural spatula files
 into the local LBM asset stash used by the other LBM-based tasks
-(``~/Documents/code/newton-adaptive/scripts/assets/lbm/``), mirroring the
+(``newton-adaptive/scripts/assets/lbm/`` in this repository), mirroring the
 existing ``plates/`` / ``forks/`` layout. Run once with::
 
     ./isaaclab.sh -p source/isaaclab_tasks/isaaclab_tasks/contrib/g1_spatula_lift/assets/fetch_lbm_spatula.py
@@ -25,7 +25,9 @@ import zipfile
 WHEEL_URL = (
     "https://github.com/ToyotaResearchInstitute/lbm_eval/releases/download/1.1.0/lbm_eval_models-1.1.0-py3-none-any.whl"
 )
-STASH_DIR = os.path.expanduser("~/Documents/code/newton-adaptive/scripts/assets/lbm")
+STASH_DIR = os.path.normpath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), *([".."] * 7), "newton-adaptive/scripts/assets/lbm")
+)
 WHEEL_PATH = os.path.join(STASH_DIR, "lbm_eval_models-1.1.0-py3-none-any.whl")
 
 # wheel-internal members to extract -> stash-relative destinations

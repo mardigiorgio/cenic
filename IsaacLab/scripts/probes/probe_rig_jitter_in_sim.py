@@ -17,7 +17,7 @@ and loop settings and reports the rig trial's signature numbers for each:
   rig+fix    : rig-like actuator, but setpoints rate-limited to the caps and the velocity
                the policy sees is the position difference over the control period
 
-  ~/Documents/code/icra2027/.venv/bin/python scripts/probes/probe_rig_jitter_in_sim.py \\
+  ../.venv/bin/python scripts/probes/probe_rig_jitter_in_sim.py \\
       --export to_rig/irl/reach_v1_bundle physics=newton
 """
 

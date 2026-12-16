@@ -52,7 +52,7 @@ VACUITY GUARDS (a probe that cannot fail is not a test)
 
 Run (single line, from the newton-adaptive repo root):
 
-    VIRTUAL_ENV=$HOME/Documents/code/IsaacLabRubato/.venv $HOME/Documents/code/IsaacLabRubato/.venv/bin/python tools/probes/sap_neutrality_mirror_probe.py
+    VIRTUAL_ENV=$PWD/../.venv $PWD/../.venv/bin/python tools/probes/sap_neutrality_mirror_probe.py
 """
 
 from __future__ import annotations
@@ -66,8 +66,6 @@ os.environ["NEWTON_SAP_DETERMINISTIC"] = "1"
 
 # sap_warp is a sibling checkout of this repo; SAP_WARP_PATH overrides.
 _REPO = pathlib.Path(__file__).resolve().parents[2]
-if not (_REPO / "newton").is_dir():  # running from the pass scratchpad
-    _REPO = pathlib.Path("/home/mdigiorgio/Documents/code/newton-adaptive")
 sys.path.insert(0, str(_REPO))
 sys.path.insert(0, os.environ.get("SAP_WARP_PATH", str(_REPO.parent / "sap_warp")))
 

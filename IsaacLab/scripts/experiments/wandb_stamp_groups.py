@@ -13,7 +13,7 @@ and, where the API allows, run.group = task and run.job_type = rung.
 Idempotent; safe to re-run while the campaign is producing new runs.
 
 USAGE (single line)
-  ~/Documents/code/icra2027/.venv/bin/python scripts/experiments/wandb_stamp_groups.py
+  ../.venv/bin/python scripts/experiments/wandb_stamp_groups.py
 """
 
 import re

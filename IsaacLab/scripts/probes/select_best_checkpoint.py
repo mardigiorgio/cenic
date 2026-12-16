@@ -12,7 +12,7 @@ of each iteration), and for every saved ``model_<k>.pt`` scores the mean success
 the ``--window`` iterations ending at k. Prints the best checkpoint name (stdout, one
 line) so a chain can substitute it, and the table on stderr.
 
-  ~/Documents/code/icra2027/.venv/bin/python scripts/probes/select_best_checkpoint.py \\
+  ../.venv/bin/python scripts/probes/select_best_checkpoint.py \\
       --run logs/rsl_rl/trossen_mug_lift/<run> --log runlogs/.../queue.log [--window 20]
 
 The log may hold several runs: ``--run`` narrows it to the block that starts after the

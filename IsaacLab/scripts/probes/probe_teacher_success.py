@@ -10,7 +10,7 @@ The training curve reports the stochastic policy; the student clones the mean. W
 mean scores below the noisy policy, the teacher has learned to lean on its exploration
 noise and needs a polish phase (entropy bonus off) before distillation.
 
-  ~/Documents/code/icra2027/.venv/bin/python scripts/probes/probe_teacher_success.py \\
+  ../.venv/bin/python scripts/probes/probe_teacher_success.py \\
       --load_run <run> --checkpoint model_1999.pt physics=newton
 """
 

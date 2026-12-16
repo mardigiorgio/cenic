@@ -42,7 +42,7 @@ to $CHECK_OUT.
 
 Run (single line, from the IsaacLab root, GPU required):
 
-    VIRTUAL_ENV=$HOME/Documents/code/IsaacLabRubato/.venv NEWTON_SAP=1 NEWTON_SAP_ADAPTIVE=1 NEWTON_SAP_DETERMINISTIC=1 CHECK_OUT=/tmp/fp32_floor.json ./isaaclab.sh -p $HOME/Documents/code/newton-adaptive/tools/probes/sap_fp32_floor_probe.py --headless
+    VIRTUAL_ENV=$PWD/../.venv NEWTON_SAP=1 NEWTON_SAP_ADAPTIVE=1 NEWTON_SAP_DETERMINISTIC=1 CHECK_OUT=/tmp/fp32_floor.json ./isaaclab.sh -p ../newton-adaptive/tools/probes/sap_fp32_floor_probe.py --headless
 """
 
 import argparse

@@ -10,7 +10,7 @@ mug_left_cm, success (1/0), note. Prints, per policy, trials / successes / rate 
 Wilson 95 % interval; for two policies also the difference of rates with its Wald 95 %
 interval and Fisher's exact p (two-sided).
 
-  ~/Documents/code/icra2027/.venv/bin/python scripts/probes/rig_comparison_tally.py --csv trials.csv [--goal_time 10]
+  ../.venv/bin/python scripts/probes/rig_comparison_tally.py --csv trials.csv [--goal_time 10]
 """
 
 from __future__ import annotations

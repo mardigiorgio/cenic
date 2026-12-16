@@ -5,9 +5,9 @@
          # OMPE-59303
          # Max thread count should be set to 16 by default
 -        os.environ["PXR_WORK_THREAD_LIMIT"] = "16"
-+        # icra2027 patch: a caller's own PXR_WORK_THREAD_LIMIT wins (OpenUSD's
-+        # physics import segfaults nondeterministically with a multi-threaded
-+        # work pool; the training launchers pin it to 1).
++        # install/patches/kit_usd_config_thread_limit.patch: a caller's own
++        # PXR_WORK_THREAD_LIMIT wins, so a launcher can keep OpenUSD's work
++        # pool single-threaded.
 +        os.environ.setdefault("PXR_WORK_THREAD_LIMIT", "16")
          os.environ["OPENBLAS_NUM_THREADS"] = "16"
  

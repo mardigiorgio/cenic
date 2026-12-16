@@ -7,7 +7,7 @@
 each way, so the park pose can be matched to the hardware by eye. Also prints the
 articulation's joint order and the LEFT-arm subset the policy observes.
 
-  ~/Documents/code/icra2027/.venv/bin/python scripts/probes/probe_right_arm_park.py --out /tmp/park
+  ../.venv/bin/python scripts/probes/probe_right_arm_park.py --out /tmp/park
 """
 
 from __future__ import annotations

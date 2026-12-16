@@ -11,7 +11,7 @@ started after those imports segfaults (two USD runtimes in one process), so
 this entry point launches Kit FIRST, then imports the rest and runs the same
 rsl_rl loop as train.py (no video recording, no distributed).
 
-  ~/Documents/code/icra2027/.venv/bin/python scripts/reinforcement_learning/train_vision.py \
+  ../.venv/bin/python scripts/reinforcement_learning/train_vision.py \
       --task IsaacContrib-Slide-Mug-Trossen-DistillVision-v0 --num_envs 256 --solver icf-adaptive \
       --load_run <teacher run folder> --checkpoint model_999.pt --max_iterations 2000 \
       --logger wandb --log_project_name icra2027-s2r --run_name s2r-distill-vision-slide physics=newton

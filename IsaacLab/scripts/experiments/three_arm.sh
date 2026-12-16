@@ -16,10 +16,10 @@
 # Sequential on purpose: two 1024-env runs do not co-reside in 32 GB.
 #
 # Override anything from the shell, e.g.
-#   SEED=7 ENVS=512 ITERS=300 ./run_three_arm.sh
-#   ARMS="icf icf-adaptive" ./run_three_arm.sh
-cd /home/mdigiorgio/Documents/code/IsaacLab || exit 1
-export VIRTUAL_ENV=$HOME/Documents/code/IsaacLabRubato/.venv
+#   SEED=7 ENVS=512 ITERS=300 scripts/experiments/three_arm.sh
+#   ARMS="icf icf-adaptive" scripts/experiments/three_arm.sh
+cd "$(dirname "$0")/../.." || exit 1
+export VIRTUAL_ENV="${VIRTUAL_ENV:-$PWD/../.venv}"
 # The Newton viewer falls back to EGL offscreen when DISPLAY is unset, so no
 # window opens. :2 is the active seat0 graphical session on this machine.
 export DISPLAY="${DISPLAY:-:2}"

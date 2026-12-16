@@ -5,6 +5,6 @@
 #   setsid nohup scripts/experiments/wandb_stamp_loop.sh > <logdir>/stamp_loop.log 2>&1 &
 cd "$(dirname "$0")/../.."
 while true; do
-  ~/Documents/code/icra2027/.venv/bin/python scripts/experiments/wandb_stamp_groups.py 2>&1 | tail -n 3
+  ../.venv/bin/python scripts/experiments/wandb_stamp_groups.py 2>&1 | tail -n 3
   sleep 600
 done

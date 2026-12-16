@@ -8,8 +8,8 @@ TEACHER_NAME=$2
 O=$3
 EXPORT=$4
 mkdir -p "$O"
-cd "$HOME/Documents/code/IsaacLab"
-export OMNI_KIT_ACCEPT_EULA=YES VIRTUAL_ENV=$HOME/Documents/code/icra2027/.venv TROSSEN_RAILS=1 PXR_WORK_THREAD_LIMIT=1 \
+cd "$(dirname "$0")/../.."
+export OMNI_KIT_ACCEPT_EULA=YES VIRTUAL_ENV=$PWD/../.venv TROSSEN_RAILS=1 PXR_WORK_THREAD_LIMIT=1 \
   ICF_MAX_RIGID_CONTACT=1024 S2R_CMD_VEL_CAP=0.5 S2R_CMD_ACC_CAP=1.0 S2R_LIFT_ANNEAL=100,700
 while systemctl --user is-active --quiet "$UNIT"; do sleep 15; done
 LOGS=logs/rsl_rl/trossen_mug_lift

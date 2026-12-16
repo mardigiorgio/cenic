@@ -88,7 +88,7 @@ Residual risk (what a clean pass does NOT establish):
 Run (single line, from the repo root; GPU by default, CPU via
 CUDA_VISIBLE_DEVICES=""):
 
-    VIRTUAL_ENV=$HOME/Documents/code/IsaacLabRubato/.venv $HOME/Documents/code/IsaacLabRubato/.venv/bin/python tools/probes/march_equivalence_probe.py
+    VIRTUAL_ENV=$PWD/../.venv $PWD/../.venv/bin/python tools/probes/march_equivalence_probe.py
 
 Expected runtime: well under 2 minutes on a warm kernel cache (module
 compilation dominates a cold run).

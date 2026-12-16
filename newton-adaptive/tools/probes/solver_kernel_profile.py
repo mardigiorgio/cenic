@@ -24,7 +24,7 @@ summed kernel total and the measured wall time, which the probe prints.
 
 Run (single line, from the newton-adaptive repo root):
 
-    VIRTUAL_ENV=$HOME/Documents/code/IsaacLabRubato/.venv $HOME/Documents/code/IsaacLabRubato/.venv/bin/python tools/probes/solver_kernel_profile.py
+    VIRTUAL_ENV=$PWD/../.venv $PWD/../.venv/bin/python tools/probes/solver_kernel_profile.py
 
 Environment: SOLVER (sap-adaptive | mujoco-adaptive | mujoco), N_ENVS, STEPS,
 WARMUP, TROSSEN_KE, TOP.

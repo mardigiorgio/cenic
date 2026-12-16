@@ -15,7 +15,7 @@ the start of its control period, the way the rig's firmware received them with g
 hardware and the input shape alone explains the trial; if it does not, the hardware's
 controller is stiffer or less damped than the sim's.
 
-  ~/Documents/code/icra2027/.venv/bin/python scripts/probes/probe_rig_setpoint_replay.py \\
+  ../.venv/bin/python scripts/probes/probe_rig_setpoint_replay.py \\
       --csv to_rig/irl/trial_2026-09-11_17-48-43_io.csv physics=newton
 """
 

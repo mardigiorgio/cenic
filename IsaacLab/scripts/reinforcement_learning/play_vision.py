@@ -9,7 +9,7 @@ termination term, and record a third-person clip from a dedicated 640x480 camera
 the high-camera mount plus the student's own three camera streams. Kit first, like
 train_vision.py.
 
-  ~/Documents/code/icra2027/.venv/bin/python scripts/reinforcement_learning/play_vision.py \\
+  ../.venv/bin/python scripts/reinforcement_learning/play_vision.py \\
       --task IsaacContrib-MugHang-Trossen-FinetuneVision-v0 --load_run <run> --checkpoint model_499.pt \\
       --solver mujoco --num_envs 8 --episodes 3 --out /tmp/s2s_vision physics=newton \\
       env.sim.dt=0.005555555555555556 env.decimation=6 env.sim.render_interval=6

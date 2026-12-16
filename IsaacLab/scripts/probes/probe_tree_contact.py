@@ -6,7 +6,7 @@
 """How hard a trained hang policy loads the (fixed) mug tree: per-step mug-tree contact
 force over a rollout, its peak, and how often it exceeds a few thresholds. Kitless.
 
-  ~/Documents/code/icra2027/.venv/bin/python scripts/probes/probe_tree_contact.py \\
+  ../.venv/bin/python scripts/probes/probe_tree_contact.py \\
       --load_run 2026-09-07_22-13-56_icf-adaptive-tree-s42 --checkpoint model_999.pt physics=newton \\
       env.sim.dt=0.011111111111111112 env.decimation=3 env.sim.render_interval=3
 """

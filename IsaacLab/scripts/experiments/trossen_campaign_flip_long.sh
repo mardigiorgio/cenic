@@ -10,7 +10,7 @@
 # 1000-iteration flip runs already on W&B.
 #
 # Launch (detached, own log dir):
-#   CAMPAIGN_LOG_DIR=$HOME/Documents/code/icra2027/runlogs/campaign_2026-09-08_flip3k \
+#   CAMPAIGN_LOG_DIR=$PWD/../runlogs/campaign_2026-09-08_flip3k \
 #     setsid nohup scripts/experiments/trossen_campaign_flip_long.sh > /dev/null 2>&1 &
 #
 # Derived from trossen_campaign.sh, whose notes follow.
@@ -40,7 +40,7 @@ SFX="-$(( FLIP_ITERS / 1000 ))k"
 SP=${CAMPAIGN_LOG_DIR:-/tmp/trossen_campaign_flip${SFX#-}}
 CAMPAIGN_WAVE=${CAMPAIGN_WAVE:-flip${SFX#-}-v1}
 mkdir -p "$SP"
-export VIRTUAL_ENV="$HOME/Documents/code/icra2027/.venv"
+export VIRTUAL_ENV="$PWD/../.venv"
 export TROSSEN_RAILS=1
 # OpenUSD's UsdPhysics.LoadUsdPhysicsFromRange segfaults nondeterministically
 # in Newton's USD import when its worker pool is unlimited (the plate scene

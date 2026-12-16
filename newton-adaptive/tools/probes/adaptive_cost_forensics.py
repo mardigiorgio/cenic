@@ -29,7 +29,7 @@ scene, one policy regime (untrained, scripted descent), and one contact config.
 
 Run (single line, from the newton-adaptive repo root):
 
-    VIRTUAL_ENV=$HOME/Documents/code/IsaacLabRubato/.venv NEWTON_ADAPTIVE_DT_HIST=1 $HOME/Documents/code/IsaacLabRubato/.venv/bin/python tools/probes/adaptive_cost_forensics.py
+    VIRTUAL_ENV=$PWD/../.venv NEWTON_ADAPTIVE_DT_HIST=1 $PWD/../.venv/bin/python tools/probes/adaptive_cost_forensics.py
 """
 
 from __future__ import annotations

@@ -18,7 +18,7 @@ goal, nominal student goal) and asserts, over N envs:
    neither tips nor slides;
 6. views: the teacher's goal varies with the tree while the student's stays constant.
 
-  ~/Documents/code/icra2027/.venv/bin/python scripts/probes/probe_free_tree.py physics=newton \\
+  ../.venv/bin/python scripts/probes/probe_free_tree.py physics=newton \\
       env.sim.dt=0.011111111111111112 env.decimation=3 env.sim.render_interval=3
 """
 

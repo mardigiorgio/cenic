@@ -20,7 +20,7 @@ cumulative substep counter) byte-for-byte and reports the first divergent
 
 Run (single line, from the newton-adaptive repo root):
 
-    VIRTUAL_ENV=$HOME/Documents/code/IsaacLabRubato/.venv $HOME/Documents/code/IsaacLabRubato/.venv/bin/python tools/probes/sap_determinism_probe.py
+    VIRTUAL_ENV=$PWD/../.venv $PWD/../.venv/bin/python tools/probes/sap_determinism_probe.py
 """
 
 from __future__ import annotations

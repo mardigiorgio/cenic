@@ -11,7 +11,7 @@ cam_high as the student receives it (augmented). The last step applies a LARGE c
 jitter and reports the mean absolute pixel change, which is zero if the USD pose edit
 does not reach the renderer.
 
-  ~/Documents/code/icra2027/.venv/bin/python scripts/probes/probe_visual_dr.py --out /tmp/vdr
+  ../.venv/bin/python scripts/probes/probe_visual_dr.py --out /tmp/vdr
 """
 
 from __future__ import annotations
