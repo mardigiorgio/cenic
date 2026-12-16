@@ -55,6 +55,10 @@ wp.config.enable_backward = False
 
 _COLLIDE_SHAPES_FLAG = int(newton.ShapeFlags.COLLIDE_SHAPES)
 
+# Two warps of independent work per world. This bounds the grids, never
+# the number of contacts read. Dense inputs take additional strides.
+_PAIR_LANES = 64
+
 
 def _normalize_filter_pairs(source) -> set[tuple[int, int]]:
     """Excluded shape pairs as a symmetric set, from any form Newton offers.
@@ -84,8 +88,9 @@ def _normalize_filter_pairs(source) -> set[tuple[int, int]]:
 
 
 @wp.kernel
-def _icf_mark_active_pairs(
+def _icf_count_body_pairs(
     active_count: int,
+    workers: int,
     rigid_contact_count: wp.array(dtype=int),
     bodies_per_env: int,
     table_dim: int,
@@ -93,41 +98,35 @@ def _icf_mark_active_pairs(
     rigid_contact_shape0: wp.array(dtype=int),
     rigid_contact_shape1: wp.array(dtype=int),
     body_pair_to_patch: wp.array(dtype=int),
-    pairid_active: wp.array(dtype=int, ndim=2),
+    pairid_count: wp.array(dtype=int, ndim=2),
 ):
-    # Pass 0a: flag which candidate body-pairs (pair-ids) have at least one
-    # contact this step, per env. One thread per contact slot.
-    tid = wp.tid()
-    if tid >= active_count:
-        return
-    live_count = rigid_contact_count[0]
-    live_count = min(live_count, active_count)
-    if tid >= live_count:
-        return
+    # Count before assigning slots. A nonzero count is also the liveness
+    # flag, so there is no second walk over Newton's contacts to count them.
+    live_count = min(rigid_contact_count[0], active_count)
+    for tid in range(wp.tid(), live_count, workers):
+        sh0 = rigid_contact_shape0[tid]
+        sh1 = rigid_contact_shape1[tid]
+        env = _contact_env_from_shapes(bodies_per_env, shape_body, sh0, sh1)
+        if env < 0:
+            continue
 
-    sh0 = rigid_contact_shape0[tid]
-    sh1 = rigid_contact_shape1[tid]
-    env = _contact_env_from_shapes(bodies_per_env, shape_body, sh0, sh1)
-    if env < 0:
-        return
+        b0 = -1
+        b1 = -1
+        if sh0 >= 0:
+            b0 = shape_body[sh0]
+        if sh1 >= 0:
+            b1 = shape_body[sh1]
+        lb0 = -1
+        lb1 = -1
+        if b0 >= 0:
+            lb0 = b0 - env * bodies_per_env
+        if b1 >= 0:
+            lb1 = b1 - env * bodies_per_env
 
-    b0 = -1
-    b1 = -1
-    if sh0 >= 0:
-        b0 = shape_body[sh0]
-    if sh1 >= 0:
-        b1 = shape_body[sh1]
-    lb0 = -1
-    lb1 = -1
-    if b0 >= 0:
-        lb0 = b0 - env * bodies_per_env
-    if b1 >= 0:
-        lb1 = b1 - env * bodies_per_env
-
-    pairid = body_pair_to_patch[(lb0 + 1) * table_dim + (lb1 + 1)]
-    if pairid < 0:
-        return
-    pairid_active[env, pairid] = 1  # idempotent
+        pairid = body_pair_to_patch[(lb0 + 1) * table_dim + (lb1 + 1)]
+        if pairid < 0:
+            continue
+        wp.atomic_add(pairid_count, env, pairid, 1)
 
 
 @wp.kernel
@@ -156,15 +155,16 @@ def _mark_active_patch_bodies(
 def _icf_assign_patch_slots(
     num_pairs: int,
     num_patches: int,
-    pairid_active: wp.array(dtype=int, ndim=2),
+    pairid_count: wp.array(dtype=int, ndim=2),
     pair_body_b_local: wp.array(dtype=int),
     pair_body_a_local: wp.array(dtype=int),
+    patch_pair_count: wp.array(dtype=int, ndim=2),
     pairid_to_slot: wp.array(dtype=int, ndim=2),
     patch_body_b_local: wp.array(dtype=int, ndim=2),
     patch_body_a_local: wp.array(dtype=int, ndim=2),
     env_active_patch_count: wp.array(dtype=int),
 ):
-    # Pass 0b: deterministically compact active pair-ids into patch slots
+    # Deterministically compact active pair-ids into patch slots
     # [0, num_patches) by ascending pair-id (reproducible, capture-safe), and
     # copy each active pair's static body roles into its assigned slot.
     # Overflow beyond num_patches is dropped — impossible when
@@ -173,62 +173,16 @@ def _icf_assign_patch_slots(
     env = wp.tid()
     count = int(0)
     for pairid in range(num_pairs):
-        if pairid_active[env, pairid] != 0 and count < num_patches:
+        contacts = pairid_count[env, pairid]
+        if contacts != 0 and count < num_patches:
+            patch_pair_count[env, count] = contacts
             pairid_to_slot[env, pairid] = count
             patch_body_b_local[env, count] = pair_body_b_local[pairid]
             patch_body_a_local[env, count] = pair_body_a_local[pairid]
             count += 1
+        else:
+            pairid_to_slot[env, pairid] = -1
     env_active_patch_count[env] = count
-
-
-@wp.kernel
-def _icf_count_pairs_per_patch(
-    active_count: int,
-    rigid_contact_count: wp.array(dtype=int),
-    bodies_per_env: int,
-    table_dim: int,
-    shape_body: wp.array(dtype=int),
-    rigid_contact_shape0: wp.array(dtype=int),
-    rigid_contact_shape1: wp.array(dtype=int),
-    body_pair_to_patch: wp.array(dtype=int),
-    pairid_to_slot: wp.array(dtype=int, ndim=2),
-    patch_pair_count: wp.array(dtype=int, ndim=2),
-):
-    # Pass 1 of patch grouping: count incoming contacts per (env, patch slot).
-    tid = wp.tid()
-    if tid >= active_count:
-        return
-    live_count = rigid_contact_count[0]
-    live_count = min(live_count, active_count)
-    if tid >= live_count:
-        return
-
-    sh0 = rigid_contact_shape0[tid]
-    sh1 = rigid_contact_shape1[tid]
-    env = _contact_env_from_shapes(bodies_per_env, shape_body, sh0, sh1)
-    if env < 0:
-        return
-
-    b0 = -1
-    b1 = -1
-    if sh0 >= 0:
-        b0 = shape_body[sh0]
-    if sh1 >= 0:
-        b1 = shape_body[sh1]
-    lb0 = -1
-    lb1 = -1
-    if b0 >= 0:
-        lb0 = b0 - env * bodies_per_env
-    if b1 >= 0:
-        lb1 = b1 - env * bodies_per_env
-
-    pairid = body_pair_to_patch[(lb0 + 1) * table_dim + (lb1 + 1)]
-    if pairid < 0:
-        return
-    patch = pairid_to_slot[env, pairid]
-    if patch < 0:
-        return  # pair active but overflowed the slot budget; contacts dropped.
-    wp.atomic_add(patch_pair_count, env, patch, 1)
 
 
 @wp.kernel
@@ -236,6 +190,8 @@ def _icf_compute_patch_segments(
     num_patches: int,
     pair_capacity: int,
     scannable_contacts: int,
+    scatter_workers: int,
+    use_full_grid: wp.array(dtype=int),
     rigid_contact_count: wp.array(dtype=int),
     patch_pair_count: wp.array(dtype=int, ndim=2),
     patch_pair_start: wp.array(dtype=int, ndim=2),
@@ -262,6 +218,10 @@ def _icf_compute_patch_segments(
     # can absorb or past what Newton actually wrote -- dropped either way.
     if env == 0:
         live = rigid_contact_count[0]
+        # Decide from the global Newton prefix, including invalid and
+        # filtered entries. The sum of placed contacts can undercount it.
+        if live > scatter_workers:
+            wp.atomic_max(use_full_grid, 0, 1)
         if live > scannable_contacts:
             wp.printf(
                 "[WARNING] ICF: Newton generated %d rigid contacts, over the "
@@ -288,6 +248,9 @@ def _icf_compute_patch_segments(
     # Per-world: `max_rigid_contact` is a per-world budget, so one dense world
     # overflows it while the global count above stays well under capacity.
     if run > pair_capacity:
+        # Keep the original scatter grid when atomic arrival order decides
+        # which contacts fit, even when the global prefix is short.
+        wp.atomic_max(use_full_grid, 0, 1)
         wp.printf(
             "[WARNING] ICF: env %d has %d rigid contacts, over max_rigid_contact "
             "(%d); dropping the excess\n",
@@ -534,52 +497,50 @@ def _icf_finalize_pairs(
     #            `params.contact_mu_dynamic_ratio` times it (Newton carries no
     #            second per-shape coefficient). Both collapse to `mu` at the
     #            default ratio of 1.
-    env, slot = wp.tid()
-    if slot >= env_pair_total[env]:
-        return
+    env, lane = wp.tid()
+    for slot in range(lane, env_pair_total[env], _PAIR_LANES):
+        p = pair_patch[env, slot]
+        bB = env * bodies_per_env + patch_body_b_local[env, p]
+        p_BC = pair_p_BcmC_W[env, slot]
 
-    p = pair_patch[env, slot]
-    bB = env * bodies_per_env + patch_body_b_local[env, p]
-    p_BC = pair_p_BcmC_W[env, slot]
+        VB = V_WB0[bB]
+        w_WB = _ang(VB)
+        v_WB = _lin(VB)
+        v_AcBc = v_WB + wp.cross(w_WB, p_BC)
 
-    VB = V_WB0[bB]
-    w_WB = _ang(VB)
-    v_WB = _lin(VB)
-    v_AcBc = v_WB + wp.cross(w_WB, p_BC)
+        lbA = patch_body_a_local[env, p]
+        if lbA >= 0:
+            bA = env * bodies_per_env + lbA
+            VA = V_WB0[bA]
+            w_WA = _ang(VA)
+            v_WA = _lin(VA)
+            p_AC = patch_p_AB_W[env, p] + p_BC
+            v_AcBc = v_AcBc - (v_WA + wp.cross(w_WA, p_AC))
 
-    lbA = patch_body_a_local[env, p]
-    if lbA >= 0:
-        bA = env * bodies_per_env + lbA
-        VA = V_WB0[bA]
-        w_WA = _ang(VA)
-        v_WA = _lin(VA)
-        p_AC = patch_p_AB_W[env, p] + p_BC
-        v_AcBc = v_AcBc - (v_WA + wp.cross(w_WA, p_AC))
+        n = pair_nhat_AB_W[env, slot]
+        d = pair_dissipation[env, slot]
+        vn0 = wp.dot(v_AcBc, n)
 
-    n = pair_nhat_AB_W[env, slot]
-    d = pair_dissipation[env, slot]
-    vn0 = wp.dot(v_AcBc, n)
+        damping = wp.float32(1.0) - d * vn0
+        damping = max(damping, wp.float32(0.0))
+        fe0 = pair_fe0[env, slot]
+        fe0 = max(fe0, wp.float32(0.0))
+        pair_fn0[env, slot] = fe0 * damping
 
-    damping = wp.float32(1.0) - d * vn0
-    damping = max(damping, wp.float32(0.0))
-    fe0 = pair_fe0[env, slot]
-    fe0 = max(fe0, wp.float32(0.0))
-    pair_fn0[env, slot] = fe0 * damping
+        vt_vec = v_AcBc - vn0 * n
+        vt0 = wp.length(vt_vec)
+        s = vt0 / stiction_tolerance
+        mu_s = pair_mu[env, slot]
+        mu_d = mu_dynamic_ratio * mu_s
 
-    vt_vec = v_AcBc - vn0 * n
-    vt0 = wp.length(vt_vec)
-    s = vt0 / stiction_tolerance
-    mu_s = pair_mu[env, slot]
-    mu_d = mu_dynamic_ratio * mu_s
-
-    # sigmoid(x) = x / sqrt(1 + x^2); transition centered at s = 10.
-    x = s - wp.float32(10.0)
-    sig = x / wp.sqrt(wp.float32(1.0) + x * x)
-    x10 = wp.float32(10.0)
-    sig10 = x10 / wp.sqrt(wp.float32(1.0) + x10 * x10)
-    pair_mu_net[env, slot] = (mu_s - mu_d) * wp.float32(0.5) * (
-        wp.float32(1.0) - sig / sig10
-    ) + mu_d
+        # sigmoid(x) = x / sqrt(1 + x^2); transition centered at s = 10.
+        x = s - wp.float32(10.0)
+        sig = x / wp.sqrt(wp.float32(1.0) + x * x)
+        x10 = wp.float32(10.0)
+        sig10 = x10 / wp.sqrt(wp.float32(1.0) + x10 * x10)
+        pair_mu_net[env, slot] = (mu_s - mu_d) * wp.float32(0.5) * (
+            wp.float32(1.0) - sig / sig10
+        ) + mu_d
 
 
 @dataclass(frozen=True)
@@ -936,7 +897,7 @@ class IcfContactPatches:
         # bounded by the active-contact budget (active pairs <= active contacts
         # <= max_rigid_contact), so only `patch_capacity` slots are ever needed.
         # Active pair-ids are compacted into slots [0, P) each step (see
-        # _icf_mark_active_pairs / _icf_assign_patch_slots), shrinking J_pack/
+        # _icf_count_body_pairs / _icf_assign_patch_slots), shrinking J_pack/
         # GJ_pack and the Hessian contraction from O(candidate pairs) to
         # O(active contacts). For low-pair scenes (num_pairs <= P) the
         # assignment is the identity, so behavior is unchanged.
@@ -988,6 +949,7 @@ class IcfContactPatches:
         self.patch_pair_start_wp = wp.zeros((E, P), dtype=int, device=self.device)
         self.patch_pair_count_eff_wp = wp.zeros((E, P), dtype=int, device=self.device)
         self.env_pair_total_wp = wp.zeros((E,), dtype=int, device=self.device)
+        self._use_full_scatter = wp.zeros(1, dtype=int, device=self.device)
         self.patch_p_AB_W_wp = wp.zeros((E, P), dtype=wp.vec3, device=self.device)
         self.patch_Rt_wp = wp.zeros((E, P), dtype=wp.float32, device=self.device)
 
@@ -995,7 +957,7 @@ class IcfContactPatches:
         # space, size num_pairs) into the P slots each step.
         n_pairs = max(self.num_pairs, 1)
         self.pairid_to_slot_wp = wp.full((E, n_pairs), -1, dtype=int, device=self.device)
-        self.pairid_active_wp = wp.zeros((E, n_pairs), dtype=int, device=self.device)
+        self.pairid_count_wp = wp.zeros((E, n_pairs), dtype=int, device=self.device)
         self.env_active_patch_count_wp = wp.zeros((E,), dtype=int, device=self.device)
         # Per-(env, slot) body roles, filled each step from the active pair's
         # static role (slot != pair-id once num_pairs > P).
@@ -1219,17 +1181,17 @@ class IcfContactPatches:
 
         # Per-step counters and the body-pair -> slot assignment, cleared as one
         # launch (all int32; see copy_kernels.zero_many).
-        zero_many(self.patch_pair_count_wp, self.patch_fill_wp, self.pairid_active_wp)
-        self.pairid_to_slot_wp.fill_(-1)
+        zero_many(self.patch_pair_count_wp, self.patch_fill_wp, self.pairid_count_wp, self._use_full_scatter)
 
-        # Pass 0a/0b: flag active body-pairs and compact them into the P patch
-        # slots (P = min(num_pairs, max_rigid_contact)), filling each slot's
-        # body roles. For num_pairs <= P this is the identity assignment.
+        # Only the live prefix matters. Count with a bounded grid, then
+        # compact by pair ID. The cap applies to workers, not contacts.
+        workers = min(scatter_dim, self.num_envs * _PAIR_LANES)
         wp.launch(
-            _icf_mark_active_pairs,
-            dim=scatter_dim,
+            _icf_count_body_pairs,
+            dim=workers,
             inputs=[
                 scatter_dim,
+                workers,
                 rigid_contact_count,
                 int(self.bodies_per_env),
                 int(self.patch_table_dim),
@@ -1237,7 +1199,7 @@ class IcfContactPatches:
                 rigid_contact_shape0,
                 rigid_contact_shape1,
                 self.body_pair_to_patch,
-                self.pairid_active_wp,
+                self.pairid_count_wp,
             ],
             device=self.device,
         )
@@ -1247,9 +1209,10 @@ class IcfContactPatches:
             inputs=[
                 int(self.num_pairs),
                 int(self.num_patches),
-                self.pairid_active_wp,
+                self.pairid_count_wp,
                 self.pair_body_b_local,
                 self.pair_body_a_local,
+                self.patch_pair_count_wp,
                 self.pairid_to_slot_wp,
                 self.patch_body_b_local,
                 self.patch_body_a_local,
@@ -1258,23 +1221,6 @@ class IcfContactPatches:
             device=self.device,
         )
 
-        wp.launch(
-            _icf_count_pairs_per_patch,
-            dim=scatter_dim,
-            inputs=[
-                scatter_dim,
-                rigid_contact_count,
-                int(self.bodies_per_env),
-                int(self.patch_table_dim),
-                self.model.shape_body,
-                rigid_contact_shape0,
-                rigid_contact_shape1,
-                self.body_pair_to_patch,
-                self.pairid_to_slot_wp,
-                self.patch_pair_count_wp,
-            ],
-            device=self.device,
-        )
         wp.launch(
             _icf_compute_patch_segments,
             dim=self.num_envs,
@@ -1285,6 +1231,8 @@ class IcfContactPatches:
                 # `max_contacts`, so the overflow warning reports the number that
                 # really truncated the contact set.
                 int(scatter_dim),
+                workers,
+                self._use_full_scatter,
                 rigid_contact_count,
                 self.patch_pair_count_wp,
                 self.patch_pair_start_wp,
@@ -1316,48 +1264,59 @@ class IcfContactPatches:
         body_q = self.free_motion.body_q
 
         scatter_kernel = _make_icf_scatter_pairs_kernel()
-        wp.launch(
-            scatter_kernel,
-            dim=scatter_dim,
-            inputs=[
-                scatter_dim,
-                rigid_contact_count,
-                int(self.bodies_per_env),
-                int(self.patch_table_dim),
-                int(self.max_rigid_contact),
-                self.model.shape_body,
-                self.body_pair_to_patch,
-                self.pairid_to_slot_wp,
-                self.pair_body_b_local,
-                rigid_contact_shape0,
-                rigid_contact_shape1,
-                point0,
-                point1,
-                normal,
-                margin0,
-                margin1,
-                stiffness,
-                body_q,
-                self.model.body_com,
-                self.patch_pair_start_wp,
-                self.patch_fill_wp,
-                self.contact_shape_mu,
-                float(self.resolved_friction),
-                wp.float32(self.params.contact_stiffness),
-                wp.float32(self.params.max_hydroelastic_stiffness),
-                wp.float32(self.params.contact_hc_dissipation),
-                self.pair_patch_wp,
-                self.pair_p_BcmC_W_wp,
-                self.pair_nhat_AB_W_wp,
-                self.pair_stiffness_wp,
-                self.pair_fe0_wp,
-                self.pair_dissipation_wp,
-                self.pair_mu_wp,
-                self.pair_phi0_wp,
-                self.pair_source_contact_wp,
-            ],
-            device=self.device,
-        )
+        scatter_inputs = [
+            scatter_dim,
+            rigid_contact_count,
+            int(self.bodies_per_env),
+            int(self.patch_table_dim),
+            int(self.max_rigid_contact),
+            self.model.shape_body,
+            self.body_pair_to_patch,
+            self.pairid_to_slot_wp,
+            self.pair_body_b_local,
+            rigid_contact_shape0,
+            rigid_contact_shape1,
+            point0,
+            point1,
+            normal,
+            margin0,
+            margin1,
+            stiffness,
+            body_q,
+            self.model.body_com,
+            self.patch_pair_start_wp,
+            self.patch_fill_wp,
+            self.contact_shape_mu,
+            float(self.resolved_friction),
+            wp.float32(self.params.contact_stiffness),
+            wp.float32(self.params.max_hydroelastic_stiffness),
+            wp.float32(self.params.contact_hc_dissipation),
+            self.pair_patch_wp,
+            self.pair_p_BcmC_W_wp,
+            self.pair_nhat_AB_W_wp,
+            self.pair_stiffness_wp,
+            self.pair_fe0_wp,
+            self.pair_dissipation_wp,
+            self.pair_mu_wp,
+            self.pair_phi0_wp,
+            self.pair_source_contact_wp,
+        ]
+
+        def scatter(width):
+            wp.launch(scatter_kernel, dim=width, inputs=scatter_inputs, device=self.device)
+
+        # Preserve the original kernel and one thread per source index.
+        # Omit only a suffix that would return before reading a shape.
+        # A strided scatter could reorder atomic slot assignment. Outside
+        # Warp graph capture, capture_if on CUDA would force a host read.
+        if workers < scatter_dim and (self.device.is_cpu or self.device.stream in self.device.captures):
+            wp.capture_if(
+                self._use_full_scatter,
+                on_true=lambda: scatter(scatter_dim),
+                on_false=lambda: scatter(workers),
+            )
+        else:
+            scatter(scatter_dim)
 
         wp.launch(
             _icf_finalize_patches,
@@ -1379,7 +1338,7 @@ class IcfContactPatches:
         )
         wp.launch(
             _icf_finalize_pairs,
-            dim=(self.num_envs, self.max_rigid_contact),
+            dim=(self.num_envs, min(self.max_rigid_contact, _PAIR_LANES)),
             inputs=[
                 int(self.bodies_per_env),
                 float(self.params.contact_stiction_tolerance),

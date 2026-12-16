@@ -77,36 +77,21 @@ def init_newton_state(
     ls_iterations_total: wp.array(dtype=int),
     momentum_cost: wp.array(dtype=scalar),
     cost_c: wp.array(dtype=scalar),
+    world_active: wp.array(dtype=int),
 ):
-    # Per-env Newton state at the top of a solve. Every env starts active,
-    # including one with no constraints at all: its ell is the plain
-    # quadratic 1/2 v'A v - r'v, so the first Newton direction is the exact
-    # step to A^-1 r and it converges after that one iteration -- the same
-    # answer a direct linear solve gives, by the same factorization.
+    # A finished world starts converged. A null mask (fixed step or
+    # boundary readout) keeps every world active, even with no contacts.
     env = wp.tid()
     iterations_env[env] = 0
     ls_iterations_total[env] = 0
-    newton_active[env] = 1
-    converged_env[env] = 0
-    momentum_cost[env] = scalar(0.0)
-    cost_c[env] = scalar(0.0)
-
-
-@wp.kernel(module="unique")
-def deactivate_masked_worlds(
-    world_active: wp.array(dtype=int),
-    newton_active: wp.array(dtype=int),
-    converged_env: wp.array(dtype=int),
-):
-    # March-level dropout: a world that has already reached its control
-    # boundary (world_active == 0) does no useful solve -- the march's commit
-    # mask discards its eval either way -- so start it converged and inactive
-    # and let every masked kernel in the Newton loop skip it. Active worlds
-    # are untouched, so their solve is bit-for-bit what it was.
-    env = wp.tid()
-    if world_active[env] == 0:
+    if world_active and world_active[env] == 0:
         newton_active[env] = 0
         converged_env[env] = 1
+    else:
+        newton_active[env] = 1
+        converged_env[env] = 0
+    momentum_cost[env] = scalar(0.0)
+    cost_c[env] = scalar(0.0)
 
 
 # -- Gradient assembly, all three per-dof passes in one launch ------------

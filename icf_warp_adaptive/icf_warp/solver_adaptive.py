@@ -68,6 +68,8 @@ def _open_frame(
     next_time: wp.array(dtype=wp.float32),
     substeps_frame: wp.array(dtype=wp.int32),
     diverged: wp.array(dtype=wp.bool),
+    unfinished: wp.array(dtype=wp.int32),
+    boundary_count: wp.array(dtype=wp.int32),
 ):
     # Rebase the clock pair so float32 magnitudes never grow with run length:
     # residual overshoot from the previous boundary is preserved bit-exactly.
@@ -76,6 +78,10 @@ def _open_frame(
     next_time[w] = boundary
     substeps_frame[w] = 0
     diverged[w] = False
+    if w == 0:
+        boundary_count[0] = boundary_count[0] + 1
+    if sim_time[w] < next_time[w]:
+        wp.atomic_add(unfinished, 0, 1)
 
 
 @wp.kernel(enable_backward=False)
@@ -91,8 +97,13 @@ def _stage_dt(
     limited: wp.array(dtype=wp.int32),
     done: wp.array(dtype=wp.int32),
     active: wp.array(dtype=wp.int32),
+    fail: wp.array(dtype=wp.int32),
+    march_iters: wp.array(dtype=wp.int32),
 ):
     w = wp.tid()
+    fail[w] = 0
+    if w == 0:
+        march_iters[0] = march_iters[0] + 1
     remaining = next_time[w] - sim_time[w]
     if remaining <= wp.float32(0.0):
         # DONE world: it still runs the batched evals, but at a benign nonzero
@@ -231,6 +242,7 @@ def _adapt_dt(
     accepted_err_sum: wp.array(dtype=wp.float32),
     rejected_finite_count: wp.array(dtype=wp.int32),
     rejected_err_sum: wp.array(dtype=wp.float32),
+    unfinished: wp.array(dtype=wp.int32),
 ):
     w = wp.tid()
     if done[w] != 0:
@@ -306,6 +318,11 @@ def _adapt_dt(
         diverged[w] = True
         sim_time[w] = next_time[w]
 
+    # All early returns are finished worlds. Count only after the exhaustion
+    # check, using the same final clocks that gate the next attempt.
+    if sim_time[w] < next_time[w]:
+        wp.atomic_add(unfinished, 0, 1)
+
 
 @wp.kernel(enable_backward=False)
 def _commit(
@@ -329,17 +346,6 @@ def _commit(
 
 
 @wp.kernel(enable_backward=False)
-def _march_status(
-    sim_time: wp.array(dtype=wp.float32),
-    next_time: wp.array(dtype=wp.float32),
-    unfinished: wp.array(dtype=wp.int32),
-):
-    w = wp.tid()
-    if sim_time[w] < next_time[w]:
-        wp.atomic_add(unfinished, 0, 1)
-
-
-@wp.kernel(enable_backward=False)
 def _bump_counter(counter: wp.array(dtype=wp.int32)):
     if wp.tid() == 0:
         counter[0] = counter[0] + 1
@@ -354,7 +360,7 @@ def _set_wide_continue(
     # Gate the wide march phase: stay wide while more than `cap` worlds are
     # still marching; hand off to the narrow (compacted) phase once the tail
     # fits the narrow grid. `unfinished[0]` is the active-world count from
-    # `_march_status`.
+    # `_open_frame` or `_adapt_dt`.
     if wp.tid() == 0:
         if unfinished[0] > cap:
             wide_continue[0] = 1
@@ -484,7 +490,7 @@ class SolverICFAdaptive(SolverICF):
         # the unfinished count falls to `_mc_cap`, then a narrow phase that
         # finishes the tail over a compacted active-world list at the fixed
         # width `_mc_cap`. `_march_continue` already holds the unfinished count
-        # (from `_march_status`); `_wide_continue` gates the wide phase on that
+        # from the clock updates. `_wide_continue` gates the wide phase on that
         # count exceeding the cap. Default off keeps the single-phase march
         # byte-for-byte.
         self._march_compact = os.environ.get("ICF_MARCH_COMPACT", "0") != "0"
@@ -623,10 +629,11 @@ class SolverICFAdaptive(SolverICF):
                 self._limited,
                 self._done,
                 self._world_active,
+                self._fail,
+                self._march_iters,
             ],
             device=dev,
         )
-        self._fail.zero_()
 
         # Geometry query at x^n (CENIC §V-A), shared by the full and first
         # half evals. Re-queried every iteration: after a reject st_cur is
@@ -710,6 +717,7 @@ class SolverICFAdaptive(SolverICF):
             ],
             device=dev,
         )
+        self._march_continue.zero_()
         wp.launch(
             _adapt_dt,
             dim=W,
@@ -738,6 +746,7 @@ class SolverICFAdaptive(SolverICF):
                 self.accepted_err_sum,
                 self.rejected_finite_count,
                 self.rejected_err_sum,
+                self._march_continue,
             ],
             device=dev,
         )
@@ -756,16 +765,6 @@ class SolverICFAdaptive(SolverICF):
             device=dev,
         )
         self.free_motion.forward_kinematics(self._st_cur)
-        wp.launch(_bump_counter, dim=1, inputs=[self._march_iters], device=dev)
-        # Refresh the gate LAST so the loop exits the iteration after the
-        # final world lands on (or is snapped to) its boundary.
-        self._march_continue.zero_()
-        wp.launch(
-            _march_status,
-            dim=W,
-            inputs=[self._sim_time, self._next_time, self._march_continue],
-            device=dev,
-        )
 
     def _march_body_wide(self, contacts=None, control=None, target_pos=None, target_qd=None, eff_dt_max=0.0):
         """Wide-phase body: one full-width march iteration, then refresh the
@@ -851,30 +850,20 @@ class SolverICFAdaptive(SolverICF):
 
         wp.copy(dest=self._st_cur.joint_q, src=state_in.joint_q)
         wp.copy(dest=self._st_cur.joint_qd, src=state_in.joint_qd)
+        self._march_continue.zero_()
         wp.launch(
             _open_frame,
             dim=W,
-            inputs=[boundary, self._sim_time, self._next_time, self._substeps_frame, self.diverged],
+            inputs=[
+                boundary, self._sim_time, self._next_time, self._substeps_frame, self.diverged,
+                self._march_continue, self._boundary_count,
+            ],
             device=dev,
         )
-        wp.launch(_bump_counter, dim=1, inputs=[self._boundary_count], device=dev)
         # The env layer may have written joint coordinates since the last
         # close; body poses must match the joint state the march starts from.
         self.free_motion.forward_kinematics(self._st_cur)
 
-        # Prime the march gate: after _open_frame every world with a positive
-        # boundary is unfinished. `wp.capture_while` records the march as a
-        # conditional graph node when an outer capture is active (the IsaacLab
-        # manager captures both ICF arms) and runs the same loop eagerly
-        # otherwise -- one code path for both, exactly like the Newton loop
-        # inside the solve.
-        self._march_continue.zero_()
-        wp.launch(
-            _march_status,
-            dim=W,
-            inputs=[self._sim_time, self._next_time, self._march_continue],
-            device=dev,
-        )
         # The march never reads the unscaled Hessian copy; only the boundary
         # readout (below) publishes it for IcfSolveResult consumers.
         self.contact_solve.emit_hessian = False

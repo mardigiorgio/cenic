@@ -58,7 +58,6 @@ from icf_warp.kernels_newton import (
     assemble_gradient_blocked_compact,
     assemble_gradient_terms_compact,
     build_body_patch_maps,
-    deactivate_masked_worlds,
     gnorm_partial,
     hessian_base_blocked,
     hessian_base_blocked_compact,
@@ -1484,19 +1483,10 @@ class IcfContactSolve:
                 self.ls_iterations_total,
                 self.momentum_cost,
                 self.cost_c,
+                world_active,
             ],
             device=self.device,
         )
-        # March-level dropout: worlds already at their control boundary start
-        # inactive so the Newton loop skips their (discarded) solve entirely.
-        # Fixed launch shape, so capture-safe; active worlds are untouched.
-        if world_active is not None:
-            wp.launch(
-                deactivate_masked_worlds,
-                dim=E,
-                inputs=[world_active, self.newton_active, self.converged_env],
-                device=self.device,
-            )
 
         if self._blocked_assembly:
             # The patch Jacobian is a constant of the Newton loop; pack it once
