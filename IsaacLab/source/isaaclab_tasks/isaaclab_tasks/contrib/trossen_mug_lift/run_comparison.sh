@@ -25,7 +25,7 @@
 # Usage (single line, from anywhere):
 #   ./source/isaaclab_tasks/isaaclab_tasks/contrib/trossen_mug_lift/run_comparison.sh
 set -u
-cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
+cd "$(dirname "$0")/../../../../.."
 export VIRTUAL_ENV="${VIRTUAL_ENV:-$PWD/../.venv}"
 
 COMMON=(--rl_library rsl_rl --task IsaacContrib-Lift-Mug-Trossen-v0 --seed 42

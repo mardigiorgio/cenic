@@ -2,7 +2,7 @@
 # Fixed-solver arm of the spatula experiment (2 substeps, mj dt 0.005).
 # Usage: ./train_spatula_fixed.sh [seed] [run-suffix]
 set -euo pipefail
-cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
+cd "$(dirname "$0")/../../../../.."
 SEED="${1:-42}"
 SUFFIX="${2:-c1}"
 exec ./isaaclab.sh train --rl_library rsl_rl \

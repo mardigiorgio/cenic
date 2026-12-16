@@ -15,7 +15,7 @@
 # LONG mode (cliff hunting: 300 iterations, watch ~iteration 87):
 #   BENCH_LONG=1 ./.../bench_contact_iter.sh
 set -u
-cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
+cd "$(dirname "$0")/../../../../.."
 export VIRTUAL_ENV="${VIRTUAL_ENV:-$PWD/../.venv}"
 # --max_iterations is ADDITIVE under --resume (verified: 158 resolved to 150+158=308),
 # so this is the count of ADDITIONAL iterations: 3 warmup + 5 measured.

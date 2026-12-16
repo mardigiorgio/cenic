@@ -2,7 +2,7 @@
 # Adaptive-solver arm of the spatula experiment (full 0.01 boundary, solver picks dt).
 # Usage: ./train_spatula_adaptive.sh [seed] [run-suffix]
 set -euo pipefail
-cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
+cd "$(dirname "$0")/../../../../.."
 SEED="${1:-42}"
 SUFFIX="${2:-c1}"
 exec ./isaaclab.sh train --rl_library rsl_rl \

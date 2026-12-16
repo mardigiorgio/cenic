@@ -24,7 +24,6 @@ set -uo pipefail
 CODE_DIR=${CODE_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../../../../.." && pwd)}
 RUBATO_DIR=${RUBATO_DIR:-$CODE_DIR}
 ISAACLAB_DIR=${ISAACLAB_DIR:-$CODE_DIR/IsaacLab}
-NEWTON_DIR=${NEWTON_DIR:-$CODE_DIR/newton-adaptive}
 
 PROJECT=${PROJECT:-rubato-ppo}
 RUN_TAG=${RUN_TAG:-r1}
@@ -72,15 +71,9 @@ die() { echo "[FATAL] $*" >&2; exit 1; }
 command -v nvidia-smi >/dev/null && nvidia-smi -L || echo "[WARN] nvidia-smi not found"
 
 if [[ "$SKIP_UPDATE" != 1 ]]; then
-  echo "[INFO] updating repos to latest origin"
-  git -C "$ISAACLAB_DIR" fetch origin || die "fetch IsaacLab failed"
-  git -C "$ISAACLAB_DIR" checkout develop || die "checkout IsaacLab develop failed"
-  git -C "$ISAACLAB_DIR" merge --ff-only origin/develop \
-    || die "IsaacLab develop diverged from origin/develop; reconcile manually or SKIP_UPDATE=1"
-  git -C "$NEWTON_DIR" fetch origin || die "fetch newton-adaptive failed"
-  git -C "$NEWTON_DIR" checkout dev || die "checkout newton-adaptive dev failed"
-  git -C "$NEWTON_DIR" merge --ff-only origin/dev \
-    || die "newton-adaptive dev diverged from origin/dev; reconcile manually or SKIP_UPDATE=1"
+  echo "[INFO] fast-forwarding the repository to its upstream branch"
+  git -C "$CODE_DIR" pull --ff-only \
+    || die "the repository cannot fast-forward to its upstream; reconcile manually or SKIP_UPDATE=1"
 fi
 
 # shellcheck disable=SC1091
