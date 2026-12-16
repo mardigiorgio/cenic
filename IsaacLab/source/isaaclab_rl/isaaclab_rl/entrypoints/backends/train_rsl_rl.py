@@ -456,11 +456,20 @@ def _run(args_cli: argparse.Namespace) -> None:
         attach_video_upload(runner, log_dir)
         dump_train_configs(log_dir, env_cfg, agent_cfg)
 
+        timing = contextlib.nullcontext()
+        if agent_cfg.class_name == "OnPolicyRunner":
+            from isaaclab_rl.entrypoints.backends.ppo_performance import configure_ppo, profile_ppo
+
+            configure_ppo(runner, args_cli.task)
+            if profile_path := os.environ.get("CENIC_PPO_PROFILE"):
+                timing = profile_ppo(runner, args_cli.task, profile_path)
+
         try:
-            runner.learn(
-                num_learning_iterations=agent_cfg.max_iterations,
-                init_at_random_ep_len=agent_cfg.init_at_random_ep_len,
-            )
+            with timing:
+                runner.learn(
+                    num_learning_iterations=agent_cfg.max_iterations,
+                    init_at_random_ep_len=agent_cfg.init_at_random_ep_len,
+                )
             print(f"Training time: {round(time.time() - start_time, 2)} seconds")
             env.close()
         except KeyboardInterrupt:

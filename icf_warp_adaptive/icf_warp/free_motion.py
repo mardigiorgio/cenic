@@ -987,9 +987,8 @@ class FreeMotion:
             device=self.model.device,
         )
 
-    def _launch_rigid_id(self, state_in: newton.State) -> None:
+    def _launch_rigid_id(self) -> None:
         model = self.model
-        self._prepare_joint_q_input(state_in)
         rigid_id_inputs = [
             self.articulation_level_joint_index,
             int(self.max_articulation_level_count),
@@ -1019,7 +1018,6 @@ class FreeMotion:
             inputs=rigid_id_inputs,
             device=model.device,
         )
-        self._launch_rigid_body_dynamics()
 
     def forward_kinematics(self, state: newton.State) -> None:
         """Write `state.body_q` / `state.body_qd` from `state.joint_q` / `joint_qd`.
@@ -1035,8 +1033,8 @@ class FreeMotion:
         whole articulation on one thread while this one walks it a level at a
         time across a block.
 
-        `joint_S_s` and `body_a_s` are overwritten as scratch: both are rebuilt
-        by the next step's `compute()` before anything reads them.
+        This also writes `joint_S_s` and `body_a_s`. The adaptive solver can
+        reuse all four outputs for the immediately following dynamics pass.
         """
         model = self.model
         wp.launch_tiled(
@@ -1268,6 +1266,7 @@ class FreeMotion:
         dt: wp.array,
         *,
         assemble_jacobian: bool,
+        kinematics_ready: bool,
     ) -> None:
         """Run the free-motion sweep off the snapshotted inputs.
 
@@ -1275,11 +1274,12 @@ class FreeMotion:
         buffers are `[linear; angular]` about each body's COM, in W.
         """
         model = self.model
-        # Both spatial force accumulators are cleared up front in one launch.
-        # `_launch_rigid_id` writes body_f_s and never touches body_ft_s, so
-        # hoisting the latter's clear above it is safe and saves a launch.
+        # Forces and the PD position snapshot are needed even after FK.
         zero_many(self.body_f_s, self.body_ft_s)
-        self._launch_rigid_id(state_in)
+        self._prepare_joint_q_input(state_in)
+        if not kinematics_ready:
+            self._launch_rigid_id()
+        self._launch_rigid_body_dynamics()
 
         wp.launch_tiled(
             self._rigid_tau_tiled,
@@ -1363,10 +1363,13 @@ class FreeMotion:
         dt: wp.array,
         *,
         assemble_jacobian: bool = True,
+        kinematics_ready: bool = False,
     ) -> None:
         """Compute free motion from a Newton state/control.
 
         `dt` is a per-world f32 device array (one entry per world).
+        `kinematics_ready` requires a just-completed `forward_kinematics`
+        on unchanged joints and this object's body buffers.
 
         Produces the residual `free_motion_joint_r = A v0 + dt*tau`, the only
         momentum input the ICF objective takes. No velocity is solved for here,
@@ -1377,6 +1380,8 @@ class FreeMotion:
         """
         if getattr(state_in, "requires_grad", False):
             raise NotImplementedError("FreeMotion does not support grad states.")
+        if kinematics_ready and (state_in.body_q is not self.body_q or state_in.body_qd is not self.body_v_s):
+            raise ValueError("Reusing kinematics requires shared free-motion body buffers.")
 
         self._snapshot_inputs(state_in, control)
-        self._compute_core(state_in, dt, assemble_jacobian=assemble_jacobian)
+        self._compute_core(state_in, dt, assemble_jacobian=assemble_jacobian, kinematics_ready=kinematics_ready)

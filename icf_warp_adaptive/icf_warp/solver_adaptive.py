@@ -516,6 +516,15 @@ class SolverICFAdaptive(SolverICF):
         self._st_half = model.state()
         self._st_soln = model.state()
 
+        # Only one private FK result is live at a time. The half step consumes
+        # its own poses, then commit rebuilds cur even after a rejected trial.
+        # Keep independent buffers if any body could be untouched by FK.
+        self._reuse_march_fk = model.body_count == model.joint_count
+        if self._reuse_march_fk:
+            for state in (self._st_cur, self._st_half):
+                state.body_q = self.free_motion.body_q
+                state.body_qd = self.free_motion.body_v_s
+
         # Optional narrow-phase re-query (CENIC §V-A: geometry at x^n and
         # x^{n+1/2} for every attempt). Attached by the host that owns the
         # collision pipeline; without one the march runs on the caller's
@@ -574,7 +583,9 @@ class SolverICFAdaptive(SolverICF):
         so only the momentum residual is refreshed at the new dt.
         """
         if pr is None:
-            pr = self.contact_patches.compute(state, contacts, control=control, dt=dt_arr)
+            pr = self.contact_patches.compute(
+                state, contacts, control=control, dt=dt_arr, kinematics_ready=self._reuse_march_fk
+            )
         else:
             self.free_motion.refresh_momentum(dt_arr)
         seed()
@@ -898,7 +909,7 @@ class SolverICFAdaptive(SolverICF):
             self._collision_pipeline.collide(self._st_cur, contacts)
         self.contact_solve.emit_hessian = True
         pr = self.contact_patches.compute(
-            self._st_cur, contacts, control=control, dt=self._dt_world
+            self._st_cur, contacts, control=control, dt=self._dt_world, kinematics_ready=self._reuse_march_fk
         )
         wp.copy(dest=v_flat, src=self._st_cur.joint_qd)
         sr = self.contact_solve.solve(

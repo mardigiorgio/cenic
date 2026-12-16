@@ -60,6 +60,7 @@ uv sync --inexact --locked
 if ! grep -q "Lipschitz-constrained policy" "$SITE/rsl_rl/algorithms/ppo.py"; then
     patch --binary -p1 -N -d "$SITE" < "$ROOT/install/patches/rsl_rl_lcp.patch"
 fi
+bash "$ROOT/install/apply_ppo_perf.sh" "$SITE"
 # Kit sets OpenUSD's work-pool size itself, in two places, overriding the
 # caller's PXR_WORK_THREAD_LIMIT. The launchers export a limit of one thread to
 # keep the Newton USD physics import off a multi-threaded pool; the patches let

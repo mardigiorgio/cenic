@@ -6,6 +6,8 @@
 """MDP terms for the mug hang: the mug lift's set, verbatim; hang-only terms land here."""
 
 import math
+import os
+from functools import lru_cache
 
 import torch
 
@@ -26,6 +28,28 @@ _HANDLE_X = (0.0385, 0.0580)
 _HANDLE_Z = (0.031, 0.087)
 
 
+_CACHE_GEOMETRY = os.getenv("CENIC_TREE_CONSTANTS", "1") == "1"
+
+
+@lru_cache(maxsize=64)
+def _cached_geometry(values: tuple, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    # A rollout can populate this cache under inference_mode. Make a normal tensor
+    # so the same constants can subsequently be saved for backward in eager mode.
+    with torch.inference_mode(False):
+        return torch.tensor(values, device=device, dtype=dtype)
+
+
+def _geometry_like(values, like: torch.Tensor) -> torch.Tensor:
+    """Read-only geometry, shared across environments and steps. Never cache poses from the simulation."""
+    # Keep the original copy semantics for mutable overrides, including tensor inputs.
+    if _CACHE_GEOMETRY and isinstance(values, tuple) and all(
+        isinstance(v, (float, int)) or (isinstance(v, tuple) and all(isinstance(x, (float, int)) for x in v))
+        for v in values
+    ):
+        return _cached_geometry(values, like.device, like.dtype)
+    return torch.tensor(values, device=like.device, dtype=like.dtype)
+
+
 def tree_delta(env, tree_name: str = "tree"):
     """Per-env rigid transform (q, t), xyzw + env-frame metres, that carries the
     tree's NOMINAL frame (the constants authored against TREE_POS / TREE_YAW_DEG)
@@ -38,8 +62,8 @@ def tree_delta(env, tree_name: str = "tree"):
 
     p_live = tree.data.root_pos_w.torch - env.scene.env_origins
     q_live = tree.data.root_quat_w.torch
-    p_nom = torch.tensor(TREE_POS, device=p_live.device, dtype=p_live.dtype).expand_as(p_live)
-    q_nom = torch.tensor(_yaw_quat_xyzw(TREE_YAW_DEG), device=p_live.device, dtype=p_live.dtype).expand_as(q_live)
+    p_nom = _geometry_like(TREE_POS, p_live).expand_as(p_live)
+    q_nom = _geometry_like(_yaw_quat_xyzw(TREE_YAW_DEG), p_live).expand_as(q_live)
     q = quat_mul(q_live, quat_inv(q_nom))
     t = p_live - quat_apply(q, p_nom)
     return q, t
@@ -48,12 +72,15 @@ def tree_delta(env, tree_name: str = "tree"):
 def branch_frame(env, branch_base_env, branch_axis_env, like: torch.Tensor):
     """The goal branch's base point and unit axis per env, (N, 3) each, in the env
     frame: the authored constants moved by :func:`tree_delta`."""
-    b0 = torch.tensor(branch_base_env, device=like.device, dtype=like.dtype).expand_as(like)
-    ax = torch.tensor(branch_axis_env, device=like.device, dtype=like.dtype).expand_as(like)
     delta = tree_delta(env)
     if delta is None:
+        # Static scenes return these views directly. Keep their storage private to the caller.
+        b0 = torch.tensor(branch_base_env, device=like.device, dtype=like.dtype).expand_as(like)
+        ax = torch.tensor(branch_axis_env, device=like.device, dtype=like.dtype).expand_as(like)
         return b0, ax
     q, t = delta
+    b0 = _geometry_like(branch_base_env, like).expand_as(like)
+    ax = _geometry_like(branch_axis_env, like).expand_as(like)
     return quat_apply(q, b0) + t, quat_apply(q, ax)
 
 
@@ -178,7 +205,7 @@ def loop_to_branch(
     obj = env.scene[object_cfg.name]
     p = obj.data.root_pos_w.torch - env.scene.env_origins
     q = obj.data.root_quat_w.torch
-    loop_w = p + quat_apply(q, torch.tensor(_LOOP_CENTER_B, device=p.device, dtype=p.dtype).expand_as(p))
+    loop_w = p + quat_apply(q, _geometry_like(_LOOP_CENTER_B, p).expand_as(p))
     b0, ax = branch_frame(env, branch_base_env, branch_axis_env, p)
     t = ((loop_w - b0) * ax).sum(dim=-1).clamp(s_range[0], s_range[1])
     closest = b0 + t.unsqueeze(-1) * ax
@@ -188,7 +215,7 @@ def loop_to_branch(
     # +Y), so proximity only pays times |axis . y_body| -- approaching the
     # branch face-on earns, hovering beside it does not (proximity alone was
     # farmed: high loop_to_branch with zero threading, run rx4ebi94).
-    y_w = quat_apply(q, torch.tensor([0.0, 1.0, 0.0], device=p.device, dtype=p.dtype).expand_as(p))
+    y_w = quat_apply(q, _geometry_like((0.0, 1.0, 0.0), p).expand_as(p))
     face_on = (y_w * ax).sum(dim=-1).abs()
     return held.float() * (1.0 - torch.tanh(d / std)) * face_on
 
@@ -453,11 +480,11 @@ class hang_fsm(ManagerTermBase):
         d_reach = torch.linalg.vector_norm(pad_pos - obj.data.root_pos_w.torch[:, None, :], dim=-1).max(dim=-1).values
         reach_prog = 1.0 - torch.tanh(d_reach / 0.4)
         lift_prog = ((p[:, 2] - 0.021) / (lift_z - 0.021)).clamp(0.0, 1.0)
-        loop_w = p + quat_apply(q, torch.tensor(_LOOP_CENTER_B, device=p.device, dtype=p.dtype).expand_as(p))
+        loop_w = p + quat_apply(q, _geometry_like(_LOOP_CENTER_B, p).expand_as(p))
         b0, ax = branch_frame(env, branch_base_env, branch_axis_env, p)
         t = ((loop_w - b0) * ax).sum(dim=-1).clamp(-0.005, 0.105)
         d_loop = torch.linalg.vector_norm(loop_w - (b0 + t.unsqueeze(-1) * ax), dim=-1)
-        y_w = quat_apply(q, torch.tensor([0.0, 1.0, 0.0], device=p.device, dtype=p.dtype).expand_as(p))
+        y_w = quat_apply(q, _geometry_like((0.0, 1.0, 0.0), p).expand_as(p))
         insert_prog = (1.0 - torch.tanh(d_loop / 0.1)) * (y_w * ax).sum(dim=-1).abs()
         gid, _ = robot.find_joints(["follower_left_left_carriage_joint"], preserve_order=True)
         open_frac = (robot.data.joint_pos.torch[:, gid[0]] / 0.044).clamp(0.0, 1.0)
@@ -627,7 +654,7 @@ def nominal_object_pose(env, command_name: str = "object_pose") -> torch.Tensor:
 def tree_tilt(env, tree_name: str = "tree") -> torch.Tensor:
     """Angle between the tree's up axis and world up, per env."""
     q = env.scene[tree_name].data.root_quat_w.torch
-    up = quat_apply(q, torch.tensor([0.0, 0.0, 1.0], device=q.device, dtype=q.dtype).expand(q.shape[0], 3))
+    up = quat_apply(q, _geometry_like((0.0, 0.0, 1.0), q).expand(q.shape[0], 3))
     return torch.acos(up[:, 2].clamp(-1.0, 1.0))
 
 
@@ -636,7 +663,7 @@ def tree_toppled(env, max_tilt: float = 0.26, max_shift: float = 0.08, tree_name
     from .trossen_mug_tree_env_cfg import TREE_POS
 
     p = env.scene[tree_name].data.root_pos_w.torch - env.scene.env_origins
-    nominal = torch.tensor(TREE_POS[:2], device=p.device, dtype=p.dtype)
+    nominal = _geometry_like(TREE_POS[:2], p)
     shift = torch.linalg.vector_norm(p[:, :2] - nominal, dim=-1)
     return (tree_tilt(env, tree_name) > max_tilt) | (shift > max_shift)
 

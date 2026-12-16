@@ -26,7 +26,7 @@ from isaaclab.utils.math import quat_apply, quat_apply_inverse, quat_inv, quat_m
 
 from ..trossen_mug_lift import standard_rewards as std
 from ..trossen_mug_lift.mdp import _finite, _pad_force_mags, mug_rim_ee_distance
-from .mdp import _LOOP_CENTER_B, branch_frame, branch_through_handle, tree_tilt
+from .mdp import _LOOP_CENTER_B, _geometry_like, branch_frame, branch_through_handle, tree_tilt
 
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
@@ -98,16 +98,15 @@ def pre_insert_keypoint_distance(
     obj = env.scene["object"]
     tree = env.scene[tree_cfg.name]
     origins = env.scene.env_origins
-    dev = origins.device
     n = origins.shape[0]
-    tgt = torch.tensor(target_pose_env, device=dev, dtype=origins.dtype).unsqueeze(0).expand(n, 7)
+    tgt = _geometry_like(target_pose_env, origins).unsqueeze(0).expand(n, 7)
     d_p, d_q = tree.data.default_root_state.torch[:, :3], tree.data.default_root_state.torch[:, 3:7]
     t_p, t_q = tree.data.root_pos_w.torch - origins, tree.data.root_quat_w.torch
     rel_p = quat_apply_inverse(d_q, tgt[:, :3] - d_p)
     rel_q = quat_mul(quat_inv(d_q), tgt[:, 3:7])
     goal_p = t_p + quat_apply(t_q, rel_p)
     goal_q = quat_mul(t_q, rel_q)
-    k = torch.tensor(keypoints, device=dev, dtype=origins.dtype)
+    k = _geometry_like(keypoints, origins)
     m = k.shape[0]
     kk = k.unsqueeze(0).expand(n, m, 3).reshape(-1, 3)
     now_p = obj.data.root_pos_w.torch - origins
@@ -172,11 +171,11 @@ def carry_insert_value(
     obj = env.scene["object"]
     p = obj.data.root_pos_w.torch - env.scene.env_origins
     q = obj.data.root_quat_w.torch
-    loop = p + quat_apply(q, torch.tensor(_LOOP_CENTER_B, device=p.device, dtype=p.dtype).expand_as(p))
+    loop = p + quat_apply(q, _geometry_like(_LOOP_CENTER_B, p).expand_as(p))
     b0, ax = branch_frame(env, branch_base_env, branch_axis_env, p)
     along = ((loop - b0) * ax).sum(dim=-1)
     lateral = torch.linalg.vector_norm(loop - (b0 + along.unsqueeze(-1) * ax), dim=-1)
-    normal = quat_apply(q, torch.tensor([0.0, 1.0, 0.0], device=p.device, dtype=p.dtype).expand_as(p))
+    normal = quat_apply(q, _geometry_like((0.0, 1.0, 0.0), p).expand_as(p))
     face_on = (normal * ax).sum(dim=-1).abs()
     entry = s_start + approach
     on_the_way = ((along < entry) & (along > s_end - approach)).float()
@@ -230,7 +229,7 @@ def _loop_centre(env: ManagerBasedRLEnv) -> torch.Tensor:
     """The centre of the mug's handle loop in the env frame."""
     obj = env.scene["object"]
     p = obj.data.root_pos_w.torch - env.scene.env_origins
-    offset = torch.tensor(_LOOP_CENTER_B, device=p.device, dtype=p.dtype).expand_as(p)
+    offset = _geometry_like(_LOOP_CENTER_B, p).expand_as(p)
     return p + quat_apply(obj.data.root_quat_w.torch, offset)
 
 
@@ -325,11 +324,11 @@ def _loop_kernel(env, std_m: float, branch_base_env, branch_axis_env, s_range=_S
     obj = env.scene["object"]
     p = obj.data.root_pos_w.torch - env.scene.env_origins
     q = obj.data.root_quat_w.torch
-    loop = p + quat_apply(q, torch.tensor(_LOOP_CENTER_B, device=p.device, dtype=p.dtype).expand_as(p))
+    loop = p + quat_apply(q, _geometry_like(_LOOP_CENTER_B, p).expand_as(p))
     b0, ax = branch_frame(env, branch_base_env, branch_axis_env, p)
     t = ((loop - b0) * ax).sum(dim=-1).clamp(s_range[0], s_range[1])
     d = torch.linalg.vector_norm(loop - (b0 + t.unsqueeze(-1) * ax), dim=-1)
-    normal = quat_apply(q, torch.tensor([0.0, 1.0, 0.0], device=p.device, dtype=p.dtype).expand_as(p))
+    normal = quat_apply(q, _geometry_like((0.0, 1.0, 0.0), p).expand_as(p))
     face_on = (normal * ax).sum(dim=-1).abs()
     return (1.0 - torch.tanh(d / std_m)) * face_on
 

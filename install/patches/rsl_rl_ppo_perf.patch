@@ -1,0 +1,145 @@
+--- a/rsl_rl/algorithms/ppo.py
++++ b/rsl_rl/algorithms/ppo.py
+@@ -25,6 +25,8 @@
+         - Schulman et al. "Proximal policy optimization algorithms." arXiv preprint arXiv:1707.06347 (2017).
+     """
+
++    _cenic_fast_ppo = False
++
+     actor: MLPModel
+     """The actor model."""
+
+@@ -197,9 +199,24 @@
+         # Symmetry loss
+         mean_symmetry_loss = 0 if self.symmetry else None
+
++        # Pinned RSL-RL 5.4.1 draws one permutation for all epochs. The
++        # standard feedforward update only reads the resulting batches.
++        # Do not cache if an extension or per-batch normalization mutates them.
++        reuse = (
++            self._cenic_fast_ppo
++            and type(self.actor) is MLPModel and type(self.critic) is MLPModel
++            and type(self.storage) is RolloutStorage
++            and not self.normalize_advantage_per_mini_batch
++            and not self.symmetry and not self.rnd
++        )
++        metrics = []
++
+         # Get mini-batch generator
+         if self.actor.is_recurrent or self.critic.is_recurrent:
+             generator = self.storage.recurrent_mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
++        elif reuse:
++            epoch = list(self.storage.mini_batch_generator(self.num_mini_batches, 1))
++            generator = iter(epoch * self.num_learning_epochs)
+         else:
+             generator = self.storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
+
+@@ -275,12 +292,15 @@
+             else:
+                 value_loss = (batch.returns - values).pow(2).mean()
+
+-            loss = surrogate_loss + self.value_loss_coef * value_loss - self.entropy_coef * entropy.mean()
++            entropy_mean = entropy.mean()
++            loss = surrogate_loss + self.value_loss_coef * value_loss - self.entropy_coef * entropy_mean
+
+             # Lipschitz-constrained policy (arXiv 2410.11825): ||d log pi / d obs||^2
+             lcp_coef = 0.002
+             if lcp_coef > 0 and not self.actor.is_recurrent:
+-                obs_gp = batch.observations.clone()
++                # Replace the actor entries with detached leaves. MLPModel
++                # concatenates inputs into independent storage before use.
++                obs_gp = batch.observations.clone(recurse=not reuse)
+                 for g in self.actor.obs_groups:
+                     obs_gp[g] = obs_gp[g].detach().requires_grad_(True)
+                 self.actor(obs_gp, stochastic_output=True)  # updates the distribution from obs_gp
+@@ -320,10 +340,16 @@
+             if self.rnd:
+                 self.rnd.optimizer.step()
+
++            # Transfer detached diagnostics together after the last update.
++            # Keep the adaptive KL decision and both actor samples in-loop.
++            if reuse:
++                metrics.extend((value_loss.detach(), surrogate_loss.detach(), entropy_mean.detach()))
++                continue
++
+             # Store the losses
+             mean_value_loss += value_loss.item()
+             mean_surrogate_loss += surrogate_loss.item()
+-            mean_entropy += entropy.mean().item()
++            mean_entropy += entropy_mean.item()
+             # RND loss
+             if mean_rnd_loss is not None:
+                 mean_rnd_loss += rnd_loss.item()
+@@ -331,6 +357,13 @@
+             if mean_symmetry_loss is not None:
+                 mean_symmetry_loss += symmetry_loss.item()
+
++        if metrics:
++            # Accumulate in the original order at Python float precision.
++            for value, surrogate, ent in torch.stack(metrics).view(-1, 3).tolist():
++                mean_value_loss += value
++                mean_surrogate_loss += surrogate
++                mean_entropy += ent
++
+         # Divide the losses by the number of updates
+         num_updates = self.num_learning_epochs * self.num_mini_batches
+         mean_value_loss /= num_updates
+--- a/rsl_rl/utils/logger.py
++++ b/rsl_rl/utils/logger.py
+@@ -50,6 +50,7 @@
+
+         # Create buffers
+         self.ep_extras = []
++        self._cenic_episodes: list[torch.Tensor] = []
+         self.rewbuffer = deque(maxlen=100)
+         self.lenbuffer = deque(maxlen=100)
+         self.cur_reward_sum = torch.zeros(self.num_envs, dtype=torch.float, device=self.device)
+@@ -141,6 +142,24 @@
+                 self.cur_reward_sum += rewards
+             self.cur_episode_length += 1
+
++            if (
++                getattr(self, "_cenic_batch_episodes", False)
++                and intrinsic_rewards is None
++                and not self.cfg["algorithm"]["rnd_cfg"]
++                and dones.ndim == 1
++            ):
++                # Snapshot before resetting. A vec-env may overwrite rewards and dones
++                # on its very next call. Avoid CUDA nonzero and per-step host reads.
++                done = dones > 0
++                self._cenic_episodes.append(torch.stack((self.cur_reward_sum, self.cur_episode_length, done)))
++                self.cur_reward_sum.masked_fill_(done, 0)
++                self.cur_episode_length.masked_fill_(done, 0)
++                return
++
++            # Keep completion order if the caller switches modes mid-rollout.
++            if self._cenic_episodes:
++                self._flush_cenic_episodes()
++
+             # Clear data for completed episodes
+             new_ids = (dones > 0).nonzero(as_tuple=False)
+             self.rewbuffer.extend(self.cur_reward_sum[new_ids][:, 0].cpu().numpy().tolist())
+@@ -153,6 +172,14 @@
+                 self.cur_ereward_sum[new_ids] = 0
+                 self.cur_ireward_sum[new_ids] = 0
+
++    def _flush_cenic_episodes(self) -> None:
++        # A single transfer, then filter on the host in step / environment order.
++        rewards, lengths, done = torch.cat(self._cenic_episodes, dim=1).cpu().numpy()
++        self._cenic_episodes.clear()
++        completed = done != 0
++        self.rewbuffer.extend(rewards[completed].tolist())
++        self.lenbuffer.extend(lengths[completed].tolist())
++
+     def log(
+         self,
+         it: int,
+@@ -173,6 +200,8 @@
+         If videos are available, they are uploaded to the logging service (W&B) as well.
+         """
+         if self.writer is not None:
++            if self._cenic_episodes:
++                self._flush_cenic_episodes()
+             collection_size = self.cfg["num_steps_per_env"] * self.num_envs * self.gpu_world_size
+             iteration_time = collect_time + learn_time
+             self.tot_timesteps += collection_size

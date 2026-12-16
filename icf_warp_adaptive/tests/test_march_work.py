@@ -1,4 +1,4 @@
-"""Mixed completion across the active-mask, exhaustion and compact paths."""
+"""Adaptive march work reuse and mixed completion."""
 
 import fixtures
 import numpy as np
@@ -32,3 +32,33 @@ def test_mixed_boundary_gate(device, monkeypatch, compact):
     np.testing.assert_array_equal(solver._sim_time.numpy(), solver._next_time.numpy())
     if compact == "1":
         assert solver._wide_iters.numpy()[0] == solver._narrow_iters.numpy()[0] == 1
+
+
+def test_march_reuses_kinematics(device, monkeypatch):
+    """A moving, driven joint must give the same readout as fresh FK at every solve."""
+    scene = fixtures.pendulum_pd(num_worlds=2, device=device)
+    model = scene.newton_model
+    dt = 1.0 / 128
+    params = IcfAdaptiveParams(dt_inner_init=dt / 2, dt_inner_max=dt / 2, tol=1.0)
+    reference = SolverICFAdaptive(model, adaptive=params)
+    reference._reuse_march_fk = False
+    reference._st_cur, reference._st_half = model.state(), model.state()
+    solver = SolverICFAdaptive(model, adaptive=params)
+
+    def redundant_fk():
+        pytest.fail("Free motion repeated the FK already run for the geometry query")
+
+    monkeypatch.setattr(solver.free_motion, "_launch_rigid_id", redundant_fk)
+    scene.newton_control.joint_f.fill_(0.25)
+    states = [model.state(), model.state()]
+    for engine, state in zip((reference, solver), states, strict=True):
+        state.joint_q.assign(np.array([0.5, -0.8], dtype=np.float32))
+        state.joint_qd.fill_(0.3)
+        engine.step(state, state, scene.newton_control, None, dt)
+    assert solver.status_summary()["march_iterations"] >= 2
+    for name in ("joint_q", "joint_qd", "body_q", "body_qd"):
+        np.testing.assert_array_equal(getattr(states[0], name).numpy(), getattr(states[1], name).numpy())
+    for name in ("body_q", "body_v_s", "joint_tau", "free_motion_joint_r"):
+        np.testing.assert_array_equal(
+            getattr(reference.free_motion, name).numpy(), getattr(solver.free_motion, name).numpy()
+        )

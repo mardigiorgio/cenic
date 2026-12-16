@@ -1049,6 +1049,7 @@ class IcfContactPatches:
         control: newton.Control | None,
         joint_target_pos: wp.array | None = None,
         dt: wp.array,
+        kinematics_ready: bool = False,
     ) -> IcfPatchResult:
         """Build patch/pair constraint data and the per-env dynamics blocks.
 
@@ -1073,7 +1074,9 @@ class IcfContactPatches:
         # patch table below has been grouped. Free motion produces the momentum
         # r by inverse dynamics and H by composite rigid body, neither of which
         # touches J, so deferring it costs nothing.
-        self.free_motion.compute(state_in, control, dt, assemble_jacobian=False)
+        self.free_motion.compute(
+            state_in, control, dt, assemble_jacobian=False, kinematics_ready=kinematics_ready
+        )
 
         if self._dm_blocks:
             # Every articulation is a 6-dof block: zero the matrix and write
