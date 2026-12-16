@@ -27,7 +27,7 @@ STYLE = {
     "mujoco": dict(color="#c0392b", marker="s", ls="--", label="MuJoCo"),
     "mujoco-adaptive": dict(color="#e67e22", marker="^", ls="-", label="MuJoCo EC"),
     "icf": dict(color="#2980b9", marker="o", ls="--", label="ICF"),
-    "icf-adaptive": dict(color="#27ae60", marker="D", ls="-", label="ICF EC (CENIC)"),
+    "icf-adaptive": dict(color="#27ae60", marker="D", ls="-", label="CENIC"),
 }
 SCENE_NOTE = {
     "hard-clutter": "hard clutter: 4 spheres + 4 cubes in a bin, k = 10⁵ N/m, v_s = 0.1 mm/s",
@@ -335,7 +335,7 @@ def stiffness_sweep() -> None:
     styles = dict(STYLE)
     ax = axes[0]
     draw(ax, ["icf", "mujoco"], "dt_s", styles, scale=1e3)
-    ax.axvline(tau / 2.0 * 1e3, color="k", lw=0.8, ls=":", label="refsafe clamp onset (δt = τ/2)")
+    ax.axvline(tau / 2.0 * 1e3, color="k", lw=0.8, ls=":", label="MuJoCo clamp onset, δt = τ/2")
     ax.set_yscale("log")
     ax.set_xticks([0.5, 1, 2, 5, 10], ["0.5", "1", "2", "5", "10"])
     ax.set_xlim(0.0, 10.7)

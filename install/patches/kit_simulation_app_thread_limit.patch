@@ -1,0 +1,12 @@
+--- a/isaacsim/simulation_app/simulation_app.py
++++ b/isaacsim/simulation_app/simulation_app.py
+@@ -467,7 +467,8 @@
+         num_cpu_cores = os.cpu_count()
+         num_threads = min(num_cpu_cores, self.config.get("limit_cpu_threads"))
+         # set env variables to limit threads
+-        os.environ["PXR_WORK_THREAD_LIMIT"] = str(num_threads)
++        # icra2027 patch: a caller's own PXR_WORK_THREAD_LIMIT wins (see omni.usd.config).
++        os.environ.setdefault("PXR_WORK_THREAD_LIMIT", str(num_threads))
+         os.environ["OPENBLAS_NUM_THREADS"] = str(num_threads)
+         # pass to kit args
+         args.append(f"--/plugins/carb.tasking.plugin/threadCount={num_threads}")

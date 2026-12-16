@@ -1,0 +1,23 @@
+--- a/rsl_rl/algorithms/ppo.py
++++ b/rsl_rl/algorithms/ppo.py
+@@ -277,6 +277,20 @@
+ 
+             loss = surrogate_loss + self.value_loss_coef * value_loss - self.entropy_coef * entropy.mean()
+ 
++            # Lipschitz-constrained policy (arXiv 2410.11825): ||d log pi / d obs||^2
++            lcp_coef = 0.002
++            if lcp_coef > 0 and not self.actor.is_recurrent:
++                obs_gp = batch.observations.clone()
++                for g in self.actor.obs_groups:
++                    obs_gp[g] = obs_gp[g].detach().requires_grad_(True)
++                self.actor(obs_gp, stochastic_output=True)  # updates the distribution from obs_gp
++                lp_gp = self.actor.get_output_log_prob(batch.actions)
++                grads = torch.autograd.grad(
++                    lp_gp.sum(), [obs_gp[g] for g in self.actor.obs_groups], create_graph=True
++                )
++                gp = sum(gr.pow(2).sum(-1) for gr in grads).mean()
++                loss = loss + lcp_coef * gp
++
+             # RND loss
+             rnd_loss = self.rnd.compute_loss(batch.observations[:original_batch_size]) if self.rnd else None  # type: ignore
+ 

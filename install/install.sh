@@ -77,6 +77,24 @@ VIRTUAL_ENV="$ROOT/.venv" OMNI_KIT_ACCEPT_EULA=YES "$CODE_DIR/IsaacLab/isaaclab.
 
 # --- ... so re-assert the editable Newton fork (and its mujoco 3.8 stack) ----
 uv sync --inexact --locked
+# rsl_rl carries a local change: the Lipschitz-constrained-policy gradient
+# penalty in PPO.update (install/patches/rsl_rl_lcp.patch, Marco 2026-09-08).
+# Idempotent: the marker comment says whether the venv's copy already has it.
+SITE="$ROOT/.venv/lib/python3.12/site-packages"
+if ! grep -q "Lipschitz-constrained policy" "$SITE/rsl_rl/algorithms/ppo.py"; then
+    patch -p1 -N -d "$SITE" < "$ROOT/install/patches/rsl_rl_lcp.patch"
+fi
+# Kit hardcodes OpenUSD's work pool to 16 threads (omni.usd.config, and
+# SimulationApp again), which makes the Newton USD physics import crash on
+# about half the boots of a camera env. The two patches make a caller's own
+# PXR_WORK_THREAD_LIMIT win; the launchers pin it to 1 (6/6 boots, 2026-09-08).
+USD_CONFIG_DIR="$(ls -d "$SITE"/isaacsim/extscache/omni.usd.config-*/ | head -1)"
+if ! grep -q "icra2027 patch" "$USD_CONFIG_DIR/omni/usd_config/extension.py"; then
+    patch -p1 -N -d "$USD_CONFIG_DIR" < "$ROOT/install/patches/kit_usd_config_thread_limit.patch"
+fi
+if ! grep -q "icra2027 patch" "$SITE/isaacsim/exts/isaacsim.simulation_app/isaacsim/simulation_app/simulation_app.py"; then
+    patch -p1 -N -d "$SITE/isaacsim/exts/isaacsim.simulation_app" < "$ROOT/install/patches/kit_simulation_app_thread_limit.patch"
+fi
 
 # --- SAP solver path --------------------------------------------------------
 # The Newton fork probes $SAP_WARP_PATH and falls back to the sibling

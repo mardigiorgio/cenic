@@ -129,10 +129,35 @@ if not rig_usd.is_file() or rig_usd.stat().st_size < 100_000:
         "  Install git-lfs, then `git -C <IsaacLab> lfs pull`."
     )
 
+# 6. rsl_rl carries the LCP gradient penalty patch (install/patches/rsl_rl_lcp.patch).
+import rsl_rl.algorithms.ppo as _ppo
+
+if "Lipschitz-constrained policy" not in pathlib.Path(_ppo.__file__).read_text(encoding="utf-8", errors="ignore"):
+    fail(
+        "rsl_rl PPO lacks the LCP gradient-penalty patch.\n"
+        "  Apply install/patches/rsl_rl_lcp.patch to the venv's rsl_rl (install.sh does this)."
+    )
+
+# 7. Kit's thread-limit setters carry the caller-wins patch (install/patches/kit_*.patch).
+site = pathlib.Path(_ppo.__file__).resolve().parents[2]
+kit_files = [
+    next(site.glob("isaacsim/extscache/omni.usd.config-*/omni/usd_config/extension.py"), None),
+    site / "isaacsim/exts/isaacsim.simulation_app/isaacsim/simulation_app/simulation_app.py",
+]
+for kf in kit_files:
+    if kf is None or not kf.is_file() or "icra2027 patch" not in kf.read_text(encoding="utf-8", errors="ignore"):
+        fail(
+            f"Kit thread-limit patch missing in {kf}.\n"
+            "  Apply install/patches/kit_usd_config_thread_limit.patch and\n"
+            "  kit_simulation_app_thread_limit.patch (install.sh does this)."
+        )
+
 print(f"newton   : {newton.__version__}  (fork active, SolverMuJoCoAdaptive present)")
 print(f"           {newton_path}")
 print(f"sap      : {'ok  (SolverSAP + SolverSAPAdaptive)' if sap_ok else 'DISABLED (see warning above)'}")
 print(f"icf      : ok  (SolverICF + SolverICFAdaptive from {icf_root})")
 print("isaaclab : ok  (isaaclab + isaaclab_newton import, newton_adaptive_ui + --solver present)")
 print(f"assets   : ok  (Trossen rig USD is a real file, {rig_usd.stat().st_size // 1_000_000} MB)")
+print("rsl_rl   : ok  (LCP gradient-penalty patch present)")
+print("kit      : ok  (PXR_WORK_THREAD_LIMIT caller-wins patches present)")
 print("OK: icra2027 platform verified.")

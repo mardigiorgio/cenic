@@ -1,4 +1,5 @@
-"""Convert a markdown file with headings, paragraphs, bullets and pipe tables
+"""Convert a markdown file with headings, paragraphs, bullets, pipe tables and
+fenced code blocks (rendered as preformatted monospace lines, for pseudocode)
 into a .docx with real tables (python-docx). Usage: md_to_docx.py in.md out.docx"""
 
 from __future__ import annotations
@@ -8,6 +9,24 @@ import sys
 
 import docx
 from docx.shared import Pt
+
+_TICK = re.compile(r"`([^`]*)`")
+
+
+def _plain(text: str) -> str:
+    """Inline code spans lose their backticks; Word has no inline code style worth the noise."""
+    return _TICK.sub(r"\1", text)
+
+
+def _add_code_block(d, code_lines: list[str]) -> None:
+    for code in code_lines:
+        p = d.add_paragraph()
+        p.paragraph_format.space_after = Pt(0)
+        p.paragraph_format.space_before = Pt(0)
+        run = p.add_run(code if code else " ")
+        run.font.name = "Courier New"
+        run.font.size = Pt(8)
+    d.add_paragraph()
 
 
 def main(src: str, dst: str) -> None:
@@ -24,8 +43,17 @@ def main(src: str, dst: str) -> None:
             continue
         m = re.match(r"^(#{1,4})\s+(.*)", ln)
         if m:
-            d.add_heading(m.group(2).strip(), level=len(m.group(1)))
+            d.add_heading(_plain(m.group(2).strip()), level=len(m.group(1)))
             i += 1
+            continue
+        if ln.startswith("```"):
+            code_lines = []
+            i += 1
+            while i < len(lines) and not lines[i].startswith("```"):
+                code_lines.append(lines[i].rstrip())
+                i += 1
+            i += 1  # closing fence
+            _add_code_block(d, code_lines)
             continue
         if ln.startswith("|"):
             rows = []
@@ -40,7 +68,7 @@ def main(src: str, dst: str) -> None:
             for r, cells in enumerate(rows):
                 for c in range(ncol):
                     cell = t.cell(r, c)
-                    cell.text = cells[c] if c < len(cells) else ""
+                    cell.text = _plain(cells[c]) if c < len(cells) else ""
                     for p in cell.paragraphs:
                         for run in p.runs:
                             run.font.size = Pt(8)
@@ -49,15 +77,15 @@ def main(src: str, dst: str) -> None:
             d.add_paragraph()
             continue
         if ln.lstrip().startswith(("- ", "* ")):
-            d.add_paragraph(ln.lstrip()[2:].strip(), style="List Bullet")
+            d.add_paragraph(_plain(ln.lstrip()[2:].strip()), style="List Bullet")
             i += 1
             continue
         para = [ln.strip()]
         i += 1
-        while i < len(lines) and lines[i].strip() and not lines[i].startswith(("|", "#", "- ", "* ")):
+        while i < len(lines) and lines[i].strip() and not lines[i].startswith(("|", "#", "- ", "* ", "```")):
             para.append(lines[i].strip())
             i += 1
-        d.add_paragraph(" ".join(para))
+        d.add_paragraph(_plain(" ".join(para)))
     d.save(dst)
     print("wrote", dst)
 
