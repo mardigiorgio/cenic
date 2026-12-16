@@ -37,8 +37,9 @@ bash install/install.sh
 ```
 
 The script builds `.venv` at the repository root and ends by running `install/verify.py`, which fails
-unless `newton`, `icf_warp`, the SAP solver and the Isaac Lab packages all load from this tree, the USD assets are
-real files rather than LFS pointers, and the three patches are applied. It is safe to re-run.
+unless `newton`, `icf_warp`, the SAP solver and the Isaac Lab packages all load from this tree, the
+USD assets are real files rather than LFS pointers, and the three patches are applied. It is safe to
+re-run.
 
 After the install, a plain `uv sync` removes the Isaac Lab packages, because the lock does not name
 them. Use `uv sync --inexact`, or run `install/install.sh` again.
@@ -177,10 +178,14 @@ In short:
   repository root (license header path, helper scripts) and fail when run from here. There is no
   root configuration yet.
 - The GitHub workflows inside the component folders do not run from a subfolder.
+- Four tests of the Newton fork fail, here and in the fork's own repository: two each in
+  `newton/tests/test_adaptive_dt_histogram.py` and `newton/tests/test_adaptive_sap.py`. They exercise a
+  `landed_fraction` option that the adaptive solvers on this branch do not have. Reproduce with
+  `cd newton-adaptive; ../.venv/bin/python -m pytest newton/tests/test_adaptive_dt_histogram.py newton/tests/test_adaptive_sap.py`.
 
 ## Licenses
 
 Each component folder carries the license of its upstream: `IsaacLab/LICENSE`,
-`newton-adaptive/LICENSE.md`, `icf_warp_adaptive/LICENSE`, `sap_warp/LICENSE`. `newton-adaptive/scripts/assets/lbm` holds
-third-party object models; `fetch_lbm_spatula.py` under `contrib/g1_spatula_lift/assets` names their
+`newton-adaptive/LICENSE.md`, `icf_warp_adaptive/LICENSE`, `sap_warp/LICENSE`.
+`newton-adaptive/scripts/assets/lbm` holds third-party object models; `fetch_lbm_spatula.py` under `contrib/g1_spatula_lift/assets` names their
 source, the `lbm_eval` release of the Toyota Research Institute.
