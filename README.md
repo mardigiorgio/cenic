@@ -22,7 +22,8 @@ tasks, the training entry points, and the experiments.
 | `pyproject.toml`, `uv.lock` | The locked part of the environment | |
 
 The four component folders keep the names of the repositories they came from. Each import commit
-records its source commit and lists what was left out; see `git log`.
+records its source commit and lists what was left out; see `git log`. The complete history of those
+repositories, every branch, is attached to the `history-2026-12-16` release as one git bundle each.
 
 ## Install
 
@@ -178,6 +179,8 @@ In short:
   repository root (license header path, helper scripts) and fail when run from here. There is no
   root configuration yet.
 - The GitHub workflows inside the component folders do not run from a subfolder.
+- `part1/report/build_p1_design_doc.py` links to commits of the former `icra2027` repository on
+  GitHub; those links no longer resolve.
 - Four tests of the Newton fork fail, here and in the fork's own repository: two each in
   `newton/tests/test_adaptive_dt_histogram.py` and `newton/tests/test_adaptive_sap.py`. They exercise a
   `landed_fraction` option that the adaptive solvers on this branch do not have. Reproduce with
