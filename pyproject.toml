@@ -99,5 +99,7 @@ url = "https://download.pytorch.org/whl/cu128"
 explicit = true
 
 [dependency-groups]
-# pytest for `isaaclab.sh -p -m pytest`, pre-commit for the hooks.
-dev = ["pytest>=8", "pytest-timeout", "pre-commit>=4"]
+# pytest for `isaaclab.sh -p -m pytest`, pre-commit for the hooks; pandas for
+# the rig-log probes in IsaacLab/scripts/probes, python-docx for the report
+# builders in part1/report and part2.
+dev = ["pytest>=8", "pytest-timeout", "pre-commit>=4", "pandas", "python-docx"]

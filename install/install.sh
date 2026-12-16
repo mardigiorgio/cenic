@@ -44,8 +44,10 @@ PYEOF
 uv sync --locked
 
 # --- Isaac Lab, editable from IsaacLab/source --------------------------------
-# This step installs Isaac Lab's own pinned upstream Newton over the fork ...
-VIRTUAL_ENV="$ROOT/.venv" OMNI_KIT_ACCEPT_EULA=YES "$ROOT/IsaacLab/isaaclab.sh" -i
+# Isaac Lab's installer resolves its dependencies at install time, outside
+# uv.lock; install/constraints.txt holds those versions fixed.
+# This step also installs Isaac Lab's own pinned upstream Newton over the fork ...
+VIRTUAL_ENV="$ROOT/.venv" OMNI_KIT_ACCEPT_EULA=YES UV_CONSTRAINT="$ROOT/install/constraints.txt" "$ROOT/IsaacLab/isaaclab.sh" -i
 
 # --- ... so put the editable Newton fork and its mujoco stack back ------------
 uv sync --inexact --locked
