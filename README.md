@@ -42,6 +42,10 @@ real files rather than LFS pointers, and the three patches are applied. It is sa
 After the install, a plain `uv sync` removes the Isaac Lab packages, because the lock does not name
 them. Use `uv sync --inexact`, or run `install/install.sh` again.
 
+The component folders still carry the `pyproject.toml` and `uv.lock` of their upstreams. Running
+`uv sync` or `uv run` inside one of them builds a second environment there, resolved from that
+folder's own pins instead of this repository's; use the root `.venv` for everything.
+
 ### What the environment is made of
 
 | Layer | Fixed by | Contents |
@@ -159,6 +163,13 @@ In short:
 - The robot-side runtime and the exported policies for the Trossen rig.
 - Training run folders, checkpoints and console logs.
 - The system-identification pipeline and the paper, which have their own repositories.
+
+## Known gaps
+
+- The pre-commit configurations inside `IsaacLab/` and `newton-adaptive/` assume their folder is the
+  repository root (license header path, helper scripts) and fail when run from here. There is no
+  root configuration yet.
+- The GitHub workflows inside the component folders do not run from a subfolder.
 
 ## Licenses
 
