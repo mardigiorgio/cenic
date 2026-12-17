@@ -1,5 +1,5 @@
 #!/bin/bash
-# The rig-standard tasks with every body free: the cutting board out of the dish rack (TASK=board) and the mug onto
+# The four rig tasks include slide, lift, the cutting board out of the dish rack (TASK=board) and the mug onto
 # the tree (TASK=tree; TASK=tree-outcome is the same task on the outcome reward, trossen_mug_tree/hang_outcome.py).
 # One train.py call, from scratch unless RESUME_RUN is set.
 #
@@ -9,16 +9,15 @@
 #   SMOKE=1 TASK=tree scripts/experiments/trossen_rig_standard.sh    # 64 envs, 2 iterations, tensorboard, foreground
 #   TASK=tree RESUME_RUN=<run folder> RESUME_CKPT=model_1950.pt ITERS=1200 S2R_TREE_DIFFICULTY=0.45 scripts/experiments/trossen_rig_standard.sh
 #
-# Options (env vars): TASK=board|tree|tree-outcome  SOLVER=icf  SEED=42  NUM_ENVS=4096  ITERS=(board 1500, tree 3000)
+# TASK=slide|lift|board|tree|tree-outcome. Slow profile by default. SOLVER=icf SEED=42 NUM_ENVS=4096.
 #   WANDB_PROJECT=hardware-experiments  RUN_SUFFIX=  (appended to the run name)
 #   RESUME_RUN=<run folder under logs/rsl_rl/trossen_mug_lift>  RESUME_CKPT=model_N.pt   (ITERS then counts on from N)
 #   DETACH=1   the run survives the terminal; its log goes to LOG_DIR (default ../runlogs/rig_standard)
 #   FORCE=1    start although another train.py is running
 # SOLVER=icf is fixed-step ICF at the tasks' own physics step (apply_standard_step); icf-adaptive is the comparison arm.
 # Task knobs, read by the env configs (the values below are the ones the launch sets when the shell leaves them unset):
-#   S2R_CMD_VEL_CAP=1.0   S2R_CMD_ACC_CAP=4.0   the deploy loop's limiter on the arm command [rad/s, rad/s^2]
-#   S2R_CMD_BRAKE=1                              the limiter brakes in time to end on a standing target (off unless
-#                                                set; the rig loop has no such law)
+#   S2R_CMD_VEL_CAP=0.5 S2R_CMD_ACC_CAP=1.0   six arm joints, discrete braking, 30 Hz
+#   S2R_RIG_PROFILE=legacy                     old checkpoint replay only
 #   S2R_GRIP_BINARY=1                            latched open/close gripper
 #   S2R_TREE_DIFFICULTY                          tree, resumed runs: where the tree-weight curriculum stood (0 = the
 #                                                heavy start, 1 = the real weight; logged as Curriculum/tree_difficulty)
@@ -40,7 +39,7 @@
 #   S2R_HANG_HELD_LEVELS                         tree: "<lowest>,<highest>" keeps only those levels of the recorded starts
 #                                                (below 0 = the return home); with env.events.reset_held_start.params.fraction=1.0
 #                                                a phase trains by itself
-#   S2R_HANG_STD_RANGE="<floor>,<ceiling>"       tree: range of the action noise; equal values fix it (the default, 0.3)
+#   S2R_HANG_STD_RANGE="<floor>,<ceiling>"       tree: range of the action noise; equal values fix it (slow profile 0.08,0.3)
 #   S2R_HANG_APPROACH_SPEED_COST_PER_M           tree: charge per metre the held mug's handle loop travels faster than
 #                                                S2R_HANG_APPROACH_SPEED_FLOOR [m/s] + its distance to the branch over
 #                                                S2R_HANG_APPROACH_TIME_S [s] (0 = no such term); it waits for
@@ -81,17 +80,17 @@ cd "$(dirname "$0")/../.."
 export OMNI_KIT_ACCEPT_EULA=YES
 export VIRTUAL_ENV="${VIRTUAL_ENV:-$PWD/../.venv}"
 export TROSSEN_RAILS=1 PXR_WORK_THREAD_LIMIT=1 ICF_MAX_RIGID_CONTACT=1024
-export S2R_CMD_VEL_CAP="${S2R_CMD_VEL_CAP:-1.0}" S2R_CMD_ACC_CAP="${S2R_CMD_ACC_CAP:-4.0}" S2R_GRIP_BINARY="${S2R_GRIP_BINARY:-1}"
-# relative arm actions are not part of these tasks: a value left in the shell must not reach the config
-unset S2R_ARM_RELATIVE_STEP
-TASK=${TASK:?TASK=board, TASK=tree or TASK=tree-outcome}
+source scripts/experiments/trossen_rig_profile.sh
+TASK=${TASK:?TASK=slide, lift, board, tree or tree-outcome}
 case "$TASK" in
+  slide) TASK_ID=IsaacContrib-Slide-Mug-Trossen-Std-v0; DEFAULT_ITERS=1500 ;;
+  lift) TASK_ID=IsaacContrib-Lift-Mug-Trossen-Plant-v0; DEFAULT_ITERS=1000 ;;
   board) TASK_ID=IsaacContrib-BoardPick-Trossen-v0; DEFAULT_ITERS=1500 ;;
   tree) TASK_ID=IsaacContrib-MugHang-Trossen-Std-v0; DEFAULT_ITERS=3000 ;;
   tree-outcome)
     TASK_ID=IsaacContrib-MugHang-Trossen-Outcome-v0; DEFAULT_ITERS=3000
     export S2R_MEAN_ACTION_ENVS="${S2R_MEAN_ACTION_ENVS:-1}" ;;
-  *) echo "TASK must be board, tree or tree-outcome, got '$TASK'" >&2; exit 2 ;;
+  *) echo "TASK must be slide, lift, board, tree or tree-outcome, got '$TASK'" >&2; exit 2 ;;
 esac
 SOLVER=${SOLVER:-icf}; SEED=${SEED:-42}; NUM_ENVS=${NUM_ENVS:-4096}; ITERS=${ITERS:-$DEFAULT_ITERS}
 WANDB_PROJECT=${WANDB_PROJECT:-hardware-experiments}

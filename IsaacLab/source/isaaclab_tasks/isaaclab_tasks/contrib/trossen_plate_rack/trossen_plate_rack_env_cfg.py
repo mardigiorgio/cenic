@@ -543,7 +543,7 @@ class TrossenBoardPickEnvCfg(TrossenPlatePickEnvCfg):
         self.commands.object_pose.ranges.pos_z = (BOARD_GOAL[2], BOARD_GOAL[2])
         self.commands.object_pose.object_point_b = BOARD_PINCH_POINT
         # Under the limiter the reach, the pull, the carry and the hold need more than the plate's 5 s.
-        self.episode_length_s = 14.0
+        self.episode_length_s = 18.0 if os.environ.get("S2R_RIG_PROFILE") == "slow" else 14.0
         # The rig-standard reward, whole: nothing inherited from the plate's.
         self.rewards = BoardRewardsCfg()
         self.terminations.rack_toppled = DoneTerm(
@@ -641,6 +641,8 @@ class TrossenBoardPickEnvCfg(TrossenPlatePickEnvCfg):
         # dynamics brackets describe the mug, not the board, so they are dropped.
         _apply_teacher_dr(self)
         _apply_actuation_dr(self)
+        if getattr(self.actions.arm_action, "cmd_brake", False):
+            self.rewards.early_termination.params["term_keys"].append("command_fault")
         for name in _DYNAMICS_DR_EVENTS:
             setattr(self.events, name, None)
         for term in (self.actions.arm_action, self.actions.gripper_action):
@@ -742,3 +744,6 @@ class TrossenBoardPickDistillEnvCfg_PLAY(TrossenBoardPickDistillEnvCfg):
         super().__post_init__()
         self.scene.num_envs = 32
         self.events.reset_held_start.params["fraction"] = 0.0
+        if getattr(self.actions.arm_action, "cmd_brake", False):
+            self.events.reset_arm_grasp_bank.params["bank_fraction"] = 1.0
+            self.events.reset_arm_grasp_bank.params["alpha_min"] = 1.0

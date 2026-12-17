@@ -98,3 +98,20 @@ gym.register(
         "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:TrossenReachPPORunnerCfg",
     },
 )
+
+# These tasks share the lift's five-step state student and matching feedforward teacher.
+_runners = "isaaclab_tasks.contrib.trossen_mug_lift.agents.rsl_rl_ppo_cfg"
+for _suffix, _env, _runner in (
+    ("", "TrossenSlideStdEnvCfg", "TrossenMugLiftStdPPORunnerCfg"),
+    ("-Distill", "TrossenSlideStdDistillEnvCfg", "TrossenRigStudentDistillationRunnerCfg"),
+    ("-Distill-Play", "TrossenSlideStdDistillEnvCfg_PLAY", "TrossenRigStudentDistillationRunnerCfg"),
+):
+    gym.register(
+        id=f"IsaacContrib-Slide-Mug-Trossen-Std{_suffix}-v0",
+        entry_point="isaaclab.envs:ManagerBasedRLEnv",
+        kwargs={
+            "env_cfg_entry_point": f"{__name__}.rig_cfg:{_env}",
+            "rsl_rl_cfg_entry_point": f"{_runners}:{_runner}",
+        },
+        disable_env_checker=True,
+    )

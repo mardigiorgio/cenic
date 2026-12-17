@@ -130,6 +130,12 @@ def main() -> int:
         fd_state: dict = {}
         raw_state: dict = {}
         shaping = args_cli.cmd_vel_cap > 0.0
+        if shaping and getattr(env_cfg.actions.arm_action, "cmd_vel_cap", 0.0) > 0.0:
+            raise ValueError("This task already shapes commands. Remove the probe's --cmd_vel_cap.")
+        if getattr(env_cfg.actions.arm_action, "cmd_brake", False):
+            from isaaclab_tasks.utils.rig_motion import check_training_motion
+
+            check_training_motion(env_cfg, args_cli.checkpoint)
         env = gym.make(args_cli.task, cfg=env_cfg)
         u = env.unwrapped
         dev = u.device

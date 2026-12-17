@@ -7,7 +7,7 @@
 #   TASK=tree CKPT=logs/rsl_rl/trossen_mug_lift/<run>/model_2150.pt scripts/experiments/trossen_rig_standard_eval.sh
 #   TASK=board CKPT=logs/rsl_rl/trossen_mug_lift/<run>/model_1000.pt scripts/experiments/trossen_rig_standard_eval.sh
 #
-# Options (env vars): TASK=board|tree  CKPT=<checkpoint>  SOLVER=icf  NUM_ENVS=256
+# Options (env vars): TASK=slide|lift|board|tree|tree-outcome  CKPT=<checkpoint>  SOLVER=icf  NUM_ENVS=256
 #   OUT_DIR=../runlogs/rig_standard/eval   results as <run>_<checkpoint>_{pregrasp,home}.json beside their logs
 #   STARTS="pregrasp home"                 which evaluations to run; the tree's are start (the task's own), handover, home
 #   STUDENT=1                              the checkpoint is a rig student (trossen_rig_student.sh), in its distillation task;
@@ -24,29 +24,45 @@ cd "$(dirname "$0")/../.."
 export OMNI_KIT_ACCEPT_EULA=YES
 export VIRTUAL_ENV="${VIRTUAL_ENV:-$PWD/../.venv}"
 export TROSSEN_RAILS=1 PXR_WORK_THREAD_LIMIT=1 ICF_MAX_RIGID_CONTACT=1024
-export S2R_CMD_VEL_CAP="${S2R_CMD_VEL_CAP:-1.0}" S2R_CMD_ACC_CAP="${S2R_CMD_ACC_CAP:-4.0}" S2R_GRIP_BINARY="${S2R_GRIP_BINARY:-1}"
+source scripts/experiments/trossen_rig_profile.sh
 # no viewer, the task's schedules at their start, no relative actions: values left in the shell must not reach the config
 unset S2R_ARM_RELATIVE_STEP S2R_DEV_VIDEO S2R_DEV_VIDEO_NUM_ENVS S2R_TREE_RAMP_DONE_ITERS
-TASK=${TASK:?TASK=board or TASK=tree}
+TASK=${TASK:?TASK=slide, lift, board, tree or tree-outcome}
 CKPT=${CKPT:?CKPT=<checkpoint file>}
 [ -f "$CKPT" ] || { echo "no checkpoint $CKPT" >&2; exit 2; }
 SOLVER=${SOLVER:-icf}; NUM_ENVS=${NUM_ENVS:-256}
 # STUDENT=1: the checkpoint is a rig student (trossen_rig_student.sh), evaluated in its distillation task; with
 # POLICY=teacher the checkpoint is a teacher's, acting from the teacher tower in the student's world
 EXTRA=()
-if [ "${STUDENT:-0}" = "1" ]; then
-  if [ "$TASK" = "tree" ]; then EXTRA=(--task IsaacContrib-MugHang-Trossen-Std-Distill-v0); else EXTRA=(--task IsaacContrib-BoardPick-Trossen-Distill-v0); fi
-  EXTRA+=(--policy "${POLICY:-own}")
-fi
+case "$TASK-${STUDENT:-0}" in
+  slide-0) EXTRA=(--task IsaacContrib-Slide-Mug-Trossen-Std-v0) ;;
+  slide-1) EXTRA=(--task IsaacContrib-Slide-Mug-Trossen-Std-Distill-Play-v0) ;;
+  lift-0) EXTRA=(--task IsaacContrib-Lift-Mug-Trossen-Plant-Play-v0) ;;
+  lift-1) EXTRA=(--task IsaacContrib-Lift-Mug-Trossen-Plant-Distill-Play-v0) ;;
+  board-0|tree-0) ;;
+  board-1) EXTRA=(--task IsaacContrib-BoardPick-Trossen-Distill-v0) ;;
+  tree-1) EXTRA=(--task IsaacContrib-MugHang-Trossen-Std-Distill-v0) ;;
+  tree-outcome-0) EXTRA=(--task IsaacContrib-MugHang-Trossen-Outcome-v0); TASK=tree ;;
+  *) echo "unsupported TASK=$TASK STUDENT=${STUDENT:-0}" >&2; exit 2 ;;
+esac
+if [ "${STUDENT:-0}" = "1" ]; then EXTRA+=(--policy "${POLICY:-own}"); fi
+case "$TASK" in
+  slide|lift) STARTS=${STARTS:-home}; EXTRA+=(--seed "${SEED:-42}") ;;
+  tree) STARTS=${STARTS:-handover home} ;;
+  board) STARTS=${STARTS:-pregrasp home} ;;
+esac
 # BUNDLE=<exported bundle dir>: the rig runtime of that bundle acts, fed the joint positions only (STARTS=home)
-if [ -n "${BUNDLE:-}" ]; then EXTRA+=(--runtime_bundle "$BUNDLE"); fi
+if [ -n "${BUNDLE:-}" ]; then
+  [ "${STUDENT:-0}" = 1 ] && [ "$STARTS" = home ] || { echo "BUNDLE requires STUDENT=1 STARTS=home" >&2; exit 2; }
+  EXTRA+=(--runtime_bundle "$BUNDLE")
+fi
 # PLACEMENT_SCALE=<x>: the bodies' placement errors as this fraction of the task's own (0: all on their marks)
 if [ -n "${PLACEMENT_SCALE:-}" ]; then EXTRA+=(--placement_scale "$PLACEMENT_SCALE"); fi
 # TEACHER_LABELS=1 (with POLICY=teacher): the teacher acts on its actions as the task shapes them into the student's
 # targets, which is what it then reads back as its last action in a distillation rollout
 if [ "${TEACHER_LABELS:-0}" = "1" ]; then EXTRA+=(--teacher_labels); fi
 if [ -n "${PROBE_ARGS:-}" ]; then read -r -a _probe_args <<< "$PROBE_ARGS"; EXTRA+=("${_probe_args[@]}"); fi
-if [ "$TASK" = "tree" ]; then STARTS=${STARTS:-handover home}; else STARTS=${STARTS:-pregrasp home}; fi
+# All tasks use the checkpoint directory and basename for result names.
 OUT_DIR=${OUT_DIR:-../runlogs/rig_standard/eval}
 mkdir -p "$OUT_DIR"
 TAG="$(basename "$(dirname "$CKPT")")_$(basename "$CKPT" .pt)${TAG_SUFFIX:-}"
@@ -57,12 +73,15 @@ TREE_HOVER="0.042 1.9697 1.8122 -0.9875 0.0 -0.043"
 TREE_HANDOVER="0.042 1.9561 1.6759 -0.8648 0.0 -0.043"
 for START in $STARTS; do
   case "$TASK-$START" in
+    slide-home|lift-home) PROBE=probe_rig_mug_home.py; ARGS=() ;;
     tree-start) PROBE=probe_hang_policy.py; ARGS=(--tree_mass end) ;;
     tree-handover) PROBE=probe_hang_policy.py; ARGS=(--tree_mass end --approach_alpha 0.0) ;;
     tree-home) PROBE=probe_hang_policy.py; ARGS=(--tree_mass end --handover_s 5.0 --approach_q $TREE_HOVER $TREE_HANDOVER $TREE_HANDOVER --approach_s 3.0 1.5 0.5 1.0 --fresh_handover) ;;
     board-pregrasp) PROBE=probe_board_policy_extract.py; ARGS=(--bank 1.0) ;;
-    board-home) PROBE=probe_board_policy_extract.py; ARGS=(--bank 0.0 --handover_s 5.0 --times 5.0 8.0 10.0 13.5) ;;
-    *) echo "STARTS are pregrasp, home for the board and start (the task's own), handover, home for the tree; got '$TASK' '$START'" >&2; exit 2 ;;
+    board-home)
+      PROBE=probe_board_policy_extract.py; ARGS=(--bank 0.0 --handover_s 5.0)
+      if [ "$S2R_RIG_PROFILE" = legacy ]; then ARGS+=(--times 5.0 8.0 10.0 13.5); fi ;;
+    *) echo "invalid start '$START' for '$TASK'" >&2; exit 2 ;;
   esac
   OUT="$OUT_DIR/${TAG}_$START"
   echo "== $TASK from $START: $PROBE ${ARGS[*]}"
@@ -73,7 +92,10 @@ import sys
 
 task, path = sys.argv[1], sys.argv[2]
 r = json.load(open(path))
-if task == "tree":
+row = r
+if task in ("slide", "lift"):
+    print(f"   ended early {r['ended_early']} of {r['worlds']}")
+elif task == "tree":
     row = r["levels"]["pre-grasp"]
     end = row.get("hung_worlds_at_end", {})
     print(f"   hung {row['hung']} of {row['worlds']}; not hung: {row['not_hung']}")
@@ -89,8 +111,16 @@ else:
     early = {k: v["worlds"] for k, v in r["ended_early"].items() if v["worlds"]}
     print(f"   success {n} of {of}; ended early: {early}")
     print(f"   seconds to success (p10, median, p90): {r.get('seconds_to_success_p10_median_p90')}")
+if "success_at_end" in row:
+    print(f"   success over final second {row['success_at_end']} of {row.get('worlds', r.get('num_envs', ''))}")
+if "motion" in r:
+    print(f"   motion {r['motion']}")
 if "runtime_bundle" in r:
-    print(f"   runtime in the loop: {r['runtime_bundle']}")
+    runtime = r["runtime_bundle"]
+    print(f"   runtime in the loop {runtime}")
+    errors = [v for k, v in runtime.items() if k.startswith("max_abs_raw_action_vs_")]
+    if not errors or any(not 0 <= error <= 1e-3 for error in errors):
+        raise SystemExit("Runtime and reference policy disagree")
 print(f"   {path}")
 EOF
 done

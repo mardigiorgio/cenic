@@ -482,6 +482,10 @@ def _apply_actuation_dr(cfg) -> None:
     shape = _delayed if S2R_PLANT == "legacy" else _firmware
     if shape is _firmware:
         cfg.actions.arm_action = _firmware(cfg.actions.arm_action, clip=dict(ARM_JOINT_CLIP), arm=True)
+        if cfg.actions.arm_action.cmd_brake:
+            from isaaclab.managers import TerminationTermCfg as DoneTerm
+
+            cfg.terminations.command_fault = DoneTerm(func=mdp.command_profile_fault)
     else:
         cfg.actions.arm_action = shape(cfg.actions.arm_action, clip=dict(ARM_JOINT_CLIP))
     for name, cap in S2R_VELOCITY_CAPS.items():

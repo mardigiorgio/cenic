@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The rig student of a rig-standard task (RIG_STANDARD.md, rule 2): a policy on what the arm itself measures, distilled
 # from the task's trained teacher in the teacher's world with the arm's plant on its brackets
-# (trossen_plant_cfg.apply_rig_student). One setup for both tasks.
+# (trossen_plant_cfg.apply_rig_student). TASK=slide, lift, board or tree.
 #   TASK=board TEACHER_RUN=<run folder under logs/rsl_rl/trossen_mug_lift> TEACHER_CKPT=model_N.pt scripts/experiments/trossen_rig_student.sh
 #   TASK=tree  TEACHER_RUN=<run folder> TEACHER_CKPT=model_N.pt scripts/experiments/trossen_rig_student.sh
 # Knobs: ITERS (900), NUM_ENVS (2048), SEED (42), SOLVER (icf), RUN_SUFFIX, WANDB_PROJECT (hardware-experiments),
@@ -13,13 +13,15 @@ cd "$(dirname "$0")/../.."
 export OMNI_KIT_ACCEPT_EULA=YES
 export VIRTUAL_ENV="${VIRTUAL_ENV:-$PWD/../.venv}"
 export TROSSEN_RAILS=1 PXR_WORK_THREAD_LIMIT=1 ICF_MAX_RIGID_CONTACT=1024
-export S2R_CMD_VEL_CAP="${S2R_CMD_VEL_CAP:-1.0}" S2R_CMD_ACC_CAP="${S2R_CMD_ACC_CAP:-4.0}" S2R_GRIP_BINARY="${S2R_GRIP_BINARY:-1}"
+source scripts/experiments/trossen_rig_profile.sh
 unset S2R_ARM_RELATIVE_STEP
-TASK=${TASK:?TASK=board or TASK=tree}
+TASK=${TASK:?TASK=slide, lift, board or tree}
 case "$TASK" in
+  slide) TASK_ID=IsaacContrib-Slide-Mug-Trossen-Std-Distill-v0 ;;
+  lift) TASK_ID=IsaacContrib-Lift-Mug-Trossen-Plant-Distill-v0 ;;
   board) TASK_ID=IsaacContrib-BoardPick-Trossen-Distill-v0 ;;
   tree) TASK_ID=IsaacContrib-MugHang-Trossen-Std-Distill-v0 ;;
-  *) echo "TASK must be board or tree, got '$TASK'" >&2; exit 2 ;;
+  *) echo "TASK must be slide, lift, board or tree, got '$TASK'" >&2; exit 2 ;;
 esac
 TEACHER_RUN=${TEACHER_RUN:?TEACHER_RUN=<teacher run folder>}; TEACHER_CKPT=${TEACHER_CKPT:?TEACHER_CKPT=model_N.pt}
 [ -f "logs/rsl_rl/trossen_mug_lift/$TEACHER_RUN/$TEACHER_CKPT" ] || { echo "no logs/rsl_rl/trossen_mug_lift/$TEACHER_RUN/$TEACHER_CKPT" >&2; exit 2; }

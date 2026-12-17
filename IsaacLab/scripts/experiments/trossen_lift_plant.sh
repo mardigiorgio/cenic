@@ -1,6 +1,6 @@
 #!/bin/bash
 # The mug lift on the identified plant (Marco, 2026-11-11): the campaign lift in the rig's identified
-# world, one mug position, nothing random, no cameras, slow by the reach's joint-speed term.
+# world, one mug position, nothing random, no cameras, with a rate-limited command profile.
 # One train.py call.
 #
 #   scripts/experiments/trossen_lift_plant.sh              # 2048 envs, ITERS iterations, W&B + video
@@ -20,6 +20,8 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 export VIRTUAL_ENV="${VIRTUAL_ENV:-$PWD/../.venv}"
 export TROSSEN_RAILS=1 PXR_WORK_THREAD_LIMIT=1 ICF_MAX_RIGID_CONTACT=1024
+export OMNI_KIT_ACCEPT_EULA=YES
+source scripts/experiments/trossen_rig_profile.sh
 SOLVER=${SOLVER:-icf-adaptive}; SEED=${SEED:-42}; NUM_ENVS=${NUM_ENVS:-2048}; ITERS=${ITERS:-1000}
 WANDB_PROJECT=${WANDB_PROJECT:-hardware-experiments}
 NAME="s2r-teacher-lift-plant-$SOLVER${RUN_SUFFIX:-}-s$SEED"

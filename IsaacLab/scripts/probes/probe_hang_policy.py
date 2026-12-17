@@ -22,6 +22,9 @@ pushed the mug before the close is reported, and the state at the handover. For 
 carrying the mug unhung: where the handle loop sits against
 the branch (station along its axis, distance from it, how face-on), the keypoint distance to the pre-insertion pose,
 and each arm joint's margin to its command limit. Printed per start level.
+The standard and Outcome tasks also report success_at_end, the number of first episodes in which the mug stayed
+hung and the arm stayed home for the final 30 policy steps. The slow profile evaluates through the step before
+timeout and gives the approach from home its own time.
 
     ./isaaclab.sh -p scripts/probes/probe_hang_policy.py --checkpoint <model.pt> --solver icf-adaptive physics=newton
 """
@@ -44,7 +47,9 @@ parser.add_argument("--num_envs", type=int, default=256)
 parser.add_argument(
     "--held_level", type=int, nargs="+", default=None, help="worlds start from these levels of the recorded-start file"
 )
-parser.add_argument("--seconds", type=float, default=15.5)
+parser.add_argument(
+    "--seconds", type=float, help="total seconds including handover (default: full slow episode or 15.5 s)"
+)
 parser.add_argument(
     "--mug_yaw_offset_deg", type=float, default=0.0, help="turn the mug on its mark by this much from its authored yaw"
 )
@@ -247,6 +252,7 @@ def main() -> int:
         HANG_APPROACH_SPEED_CAP,
         HANG_APPROACH_SPEED_FLOOR,
         HANG_APPROACH_TIME_S,
+        HANG_HOME_TOL,
         HANG_MUG_KEYPOINTS,
         HANG_PRE_INSERT_POSE,
     )
@@ -330,6 +336,15 @@ def main() -> int:
             env_cfg.events.reset_held_start.params["trajectory"] = levels
         if args_cli.seed is not None:
             env_cfg.seed = args_cli.seed
+        braked = bool(getattr(env_cfg.actions.arm_action, "cmd_brake", False))
+        if braked:
+            from isaaclab_tasks.utils.rig_motion import check_training_motion
+
+            check_training_motion(env_cfg, args_cli.checkpoint)
+        slow = os.environ.get("S2R_RIG_PROFILE") == "slow"
+        if slow and args_cli.handover_s > 0.0 and not args_cli.multi_episode_s:
+            # Leave the full training horizon for the policy after the approach from home.
+            env_cfg.episode_length_s += args_cli.handover_s
         env = gym.make(args_cli.task, cfg=env_cfg)
         u = env.unwrapped
         dev = u.device
@@ -388,7 +403,8 @@ def main() -> int:
             rt_module_spec.loader.exec_module(rt_module)
             VisionStudentRuntime = rt_module.VisionStudentRuntime
 
-            runtimes = [VisionStudentRuntime(args_cli.runtime_bundle, device="cpu") for _ in range(n)]
+            rt_kwargs = {"profiled": True} if braked else {}
+            runtimes = [VisionStudentRuntime(args_cli.runtime_bundle, device="cpu", **rt_kwargs) for _ in range(n)]
             rt_joint_ids = [u.scene["robot"].joint_names.index(name) for name in bundle_spec["joints"]["names"]]
             rt_zero_vel = [0.0] * len(rt_joint_ids)
         obj, tree = u.scene["object"], u.scene["tree"]
@@ -592,7 +608,8 @@ def main() -> int:
         )
         rm_ = u.reward_manager
         paid = torch.zeros(n, len(rm_.active_terms), device=dev)
-        k_hung, k_push = rm_.active_terms.index("hung"), rm_.active_terms.index("tree_push")
+        k_hung = rm_.active_terms.index("hung")
+        k_push = rm_.active_terms.index("tree_push") if "tree_push" in rm_.active_terms else -1
         k_home_progress = rm_.active_terms.index("home_progress") if "home_progress" in rm_.active_terms else -1
         k_slip = rm_.active_terms.index("mug_slip") if "mug_slip" in rm_.active_terms else -1
         # the tree's path: from its poses at each control step, and from its velocity at the end of each
@@ -607,7 +624,19 @@ def main() -> int:
         # the command delay each world's first episode runs under, when the task draws one per episode
         _arm = u.action_manager.get_term("arm_action")
         delay0 = None if getattr(_arm, "_delay_env", None) is None else _arm._delay_env.squeeze(1).clone()
-        for step in range(1, int(round(args_cli.seconds / u.step_dt)) + 1):
+        # A timeout would replace the final state with a new episode.
+        steps = u.max_episode_length - 1 if slow else round(15.5 / u.step_dt)
+        if args_cli.seconds is not None:
+            steps = round(args_cli.seconds / u.step_dt)
+        home_q = robot_h.data.default_joint_pos.torch[:, arm_term._joint_ids]
+        audit = None
+        if braked:
+            from rig_motion_audit import MotionAudit
+
+            audit = MotionAudit(u)
+        # A run with fewer than 30 policy steps cannot demonstrate sustained success.
+        success_at_end = torch.full_like(alive, steps - handover >= 30)
+        for step in range(1, steps + 1):
             if args_cli.dump_obs and step == handover + 1:
                 om = u.observation_manager
                 for term_name, buf in om._group_obs_term_history_buffer["policy"].items():
@@ -642,6 +671,7 @@ def main() -> int:
                         frac = min(1.0, max(0.0, (t - times[seg]) / max(times[seg + 1] - times[seg], 1e-6)))
                         target = knots[seg] + (knots[seg + 1] - knots[seg]) * frac
                         act[:, a0:a1] = (target - arm_term._offset) / arm_term._scale
+                targets = None
                 if runtimes is not None:
                     jp = u.scene["robot"].data.joint_pos.torch[:, rt_joint_ids].cpu().numpy()
                     if step == 1:
@@ -655,10 +685,16 @@ def main() -> int:
                             f" the farthest world's joints {[round(float(v), 4) for v in jp[rt_worst_world]]}",
                             flush=True,
                         )
-                    act_rt = torch.as_tensor(
-                        np.stack([rt.step({}, jp[i], rt_zero_vel)["raw_action"] for i, rt in enumerate(runtimes)]),
-                        device=dev,
-                    )
+                    raw = np.zeros(tuple(act.shape), dtype=np.float32)
+                    if braked:
+                        targets = np.zeros((n, 6), dtype=np.float32)
+                    # The bundle keeps its own controller state. Never advance it across an automatic reset.
+                    for i in np.flatnonzero(alive.cpu().numpy()):
+                        output = runtimes[i].step({}, jp[i], rt_zero_vel)
+                        raw[i] = output["raw_action"]
+                        if braked:
+                            targets[i] = output["arm_targets"]
+                    act_rt = torch.as_tensor(raw, device=dev)
                     if bool(alive.any()):
                         key = "handover" if step <= handover else "policy"
                         rt_worst[key] = max(rt_worst[key], float((act_rt - act)[alive].abs().max()))
@@ -671,6 +707,8 @@ def main() -> int:
                 if step > handover:
                     step_wall += time.perf_counter() - t_step
                     step_count += 1
+                if audit is not None:
+                    audit.observe(alive, targets)
             # what each reward term paid this step, in the worlds still in their first episode
             paid_now = rm_._step_reward * float(u.step_dt)
             paid += torch.where((alive & ~dones.bool()).unsqueeze(-1), paid_now, torch.zeros_like(paid_now))
@@ -817,7 +855,7 @@ def main() -> int:
                             d_s[:, 2],
                             paid_now.sum(dim=1),
                             paid_now[:, k_hung],
-                            paid_now[:, k_push],
+                            paid_now[:, k_push] if k_push >= 0 else torch.zeros_like(rise),
                             (dones.bool() & alive).float(),
                             (tm.get_term("tree_toppled") & alive).float(),
                             value_now,
@@ -867,6 +905,10 @@ def main() -> int:
                 # a world that ended on this step already shows its next episode: keep the step before
                 last[key] = torch.where(alive & ~dones.bool(), val, prev)
             alive &= ~dones.bool()
+            if step > steps - 30:
+                q_now = robot_h.data.joint_pos.torch[:, arm_term._joint_ids]
+                home = torch.linalg.vector_norm(q_now - home_q, dim=-1) < HANG_HOME_TOL
+                success_at_end &= alive & hung_term._holds & home
 
         # the first episode's reward by term: over all worlds, and split by whether the hang latched
         latched_end = hung_term._succeeded & alive
@@ -1046,6 +1088,7 @@ def main() -> int:
                 "mug_mu_mean": mug_mu0.mean(dim=1),
                 "robot_mu_max": robot_mu0.max(dim=1).values,
                 "joint_stiffness": robot.data.joint_stiffness.torch,
+                "success_at_end": success_at_end,
                 "joint_damping": robot.data.joint_damping.torch,
                 "hung_step": hung_step,
                 "min_pre": torch.where(torch.isfinite(min_pre), min_pre, torch.full_like(min_pre, -1.0)),
@@ -1063,6 +1106,9 @@ def main() -> int:
         report = {
             "checkpoint": args_cli.checkpoint,
             "num_envs": n,
+            "policy_steps": step_count,
+            "success_at_end": int(success_at_end.sum()),
+            "motion": audit.report() if audit is not None else {},
             "placement_fraction_of_the_tasks_own": placement_frac,
             "teacher_labels": bool(args_cli.teacher_labels),
             "levels": {},
@@ -1100,6 +1146,7 @@ def main() -> int:
             row = {
                 "worlds": int(m.sum()),
                 "hung": int((ok & m).sum()),
+                "success_at_end": int((success_at_end & m).sum()),
                 "ever_clamped": int((ever["held"] & m).sum()),
                 "ever_lifted": int((ever["lifted"] & m).sum()),
                 "ever_threaded": int((ever["threaded"] & m).sum()),
@@ -1110,6 +1157,8 @@ def main() -> int:
                     names[c]: int(((cls == c) & m & ~ok).sum()) for c in range(6) if int(((cls == c) & m & ~ok).sum())
                 },
             }
+            if levels is None:
+                row["motion"] = report["motion"]
             q3t = torch.tensor([0.1, 0.5, 0.9], device=dev)
             tm_ = toppled & m
             if tm_.any():

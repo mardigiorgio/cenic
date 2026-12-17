@@ -424,6 +424,12 @@ def _run(args_cli: argparse.Namespace) -> None:
             else:
                 resume_path = get_checkpoint_path(log_root_path, agent_cfg.load_run, agent_cfg.load_checkpoint)
 
+        if os.environ.get("S2R_RIG_PROFILE") == "slow":
+            from isaaclab_tasks.utils.rig_motion import record_training_motion
+
+            loading = agent_cfg.resume or agent_cfg.algorithm.class_name == "Distillation"
+            record_training_motion(env_cfg, log_dir, resume_path if loading else None)
+
         env = wrap_training_capture(env, log_dir, args_cli)
 
         start_time = time.time()

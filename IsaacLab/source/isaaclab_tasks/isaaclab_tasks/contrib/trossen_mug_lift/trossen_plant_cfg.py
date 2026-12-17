@@ -310,6 +310,9 @@ class TrossenMugLiftPlantEnvCfg(TrossenMugLiftEnvCfg):
         # set, shape the plant, then drop every randomizing event
         _apply_teacher_dr(self)
         _apply_actuation_dr(self)
+        if os.environ.get("S2R_RIG_PROFILE") == "slow":
+            self.episode_length_s = 10.0
+            self.rewards.early_termination.params["term_keys"].append("command_fault")
         for name in _DYNAMICS_DR_EVENTS:
             setattr(self.events, name, None)
         for term in (self.actions.arm_action, self.actions.gripper_action):

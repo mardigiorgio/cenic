@@ -128,6 +128,8 @@ class hang_outcome(ManagerTermBase):
 
     ``_succeeded`` (the hang latched) and ``_holds`` (the mug hangs this step) are what the hung-and-released income
     of the standard reward exposes: the curricula and the guidance read them; ``_done`` is the complete outcome.
+    The curriculum can instead read ``_stable`` or ``_home_stable`` for a hang or completed return
+    maintained over the latest hold window. Losing the mug clears both without paying twice.
     Logged per finished episode: Metrics/hang_success, Metrics/task_done (the outcome was completed), Metrics/way_home
     (share of the way home paid, of the episodes that hung), Metrics/survival (of the completed episodes), and the
     episode's violations: Metrics/overspeed_m (distance the loop travelled above its allowance),
@@ -140,6 +142,8 @@ class hang_outcome(ManagerTermBase):
         n, dev = env.num_envs, env.device
         self._count = torch.zeros(n, device=dev)
         self._succeeded = torch.zeros(n, dtype=torch.bool, device=dev)
+        self._stable = torch.zeros_like(self._succeeded)
+        self._home_stable = torch.zeros_like(self._succeeded)
         self._holds = torch.zeros(n, dtype=torch.bool, device=dev)
         self._done = torch.zeros(n, dtype=torch.bool, device=dev)
         self._hang_paid = torch.zeros(n, dtype=torch.bool, device=dev)
@@ -175,6 +179,8 @@ class hang_outcome(ManagerTermBase):
             total[env_ids] = 0.0
         self._count[env_ids] = 0.0
         self._succeeded[env_ids] = False
+        self._stable[env_ids] = False
+        self._home_stable[env_ids] = False
         self._holds[env_ids] = False
         self._done[env_ids] = False
         self._hang_paid[env_ids] = False
@@ -217,6 +223,7 @@ class hang_outcome(ManagerTermBase):
         hung = branch_through_handle(env, **branch) & released & calm & on_tree & upright
         self._count = torch.where(hung, self._count + 1.0, torch.zeros_like(self._count))
         self._succeeded |= self._count >= hold_steps
+        self._stable = (self._count >= hold_steps) & ~env.termination_manager.terminated
         self._holds = hung
 
         # the constraints of this step
@@ -271,6 +278,7 @@ class hang_outcome(ManagerTermBase):
         self._home_hist[:, self._home_col] = now
         self._home_col = (self._home_col + 1) % self._home_hist.shape[1]
         d = self._home_hist.amax(dim=1)
+        self._home_stable = self._stable & (self._count >= home_hold_steps) & (d < home_tol)
         self._home_from = torch.where(latched, d, self._home_from)
         self._hang_paid |= latched
         # the return: the share of the way home the arm has come, counted beyond its mark and while the mug hangs

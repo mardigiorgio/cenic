@@ -26,6 +26,8 @@ from . import hang_outcome as outcome
 from . import mdp
 from .trossen_sim2real_cfg import (
     _ARM_JOINTS,
+    _GOAL_BRANCH_COL,
+    _SLOW_RIG,
     _HELD,
     _STD_GATE,
     HANG_APPROACH_RELEASE_WINDOW_S,
@@ -117,6 +119,7 @@ _STAGE_PARAMS = {
         "s_start": HANG_INSERT_S_START,
         "s_end": HANG_INSERT_S_END,
         "lateral_tol": 0.01,
+        "branch_radius": _GOAL_BRANCH_COL[2] if _SLOW_RIG else 0.0,
         "face_on_min": 0.9,
     },
     "branch": dict(_STD_GATE),
@@ -215,6 +218,8 @@ class TrossenMugHangOutcomeEnvCfg(TrossenMugHangStdEnvCfg):
             filter_shape_prim_expr=["{ENV_REGEX_NS}/MugTree/collisions_.*/.*"],
         )
         self.rewards = HangOutcomeRewardsCfg()
+        if getattr(self.actions.arm_action, "cmd_brake", False):
+            self.rewards.failure.params["term_keys"] += ("command_fault",)
         # the control cost is fixed, so nothing ramps a reward weight
         self.curriculum.action_rate_ramp = None
         self.curriculum.joint_vel_ramp = None
@@ -226,7 +231,10 @@ class TrossenMugHangOutcomeEnvCfg(TrossenMugHangStdEnvCfg):
         # the whole task from its real starts: hung and the arm home, the recorded starts left out
         self.curriculum.task_done = CurrTerm(
             func=std.start_filtered_success_rate,
-            params={"success_source": "reward:hung._done", "exclude_started": "_held_started"},
+            params={
+                "success_source": "reward:hung._home_stable" if _SLOW_RIG else "reward:hung._done",
+                "exclude_started": "_held_started",
+            },
         )
 
 

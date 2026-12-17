@@ -19,6 +19,10 @@ mean removed (``table_view_tensor``, the one image path on both sides of the con
   out = rt.step({"cam_high": rgb_hw3_uint8, "cam_low": ..., "cam_wrist": ...}, joint_pos, joint_vel)
   out["arm_targets"], out["gripper_targets"]   # radians / metres, in spec["actions"][*]["joint_names"] order
 
+For bundles with command_profile the caller must pass profiled=True. arm_targets
+are final six-axis commands before firmware interpolation. arm_goal is the
+unprofiled target for diagnostics. Stop on any error. Reset only at rest.
+
 Three parts of a spec are optional, and a spec without them runs as before:
 
 - ``actions.<group>.binary``: the group is one latched open/close decision (the sim's
@@ -36,12 +40,24 @@ Three parts of a spec are optional, and a spec without them runs as before:
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
+from functools import lru_cache
 
 import numpy as np
 import torch
 import torch.nn.functional as F
+
+
+@lru_cache(maxsize=1)
+def _profile_class():
+    # Probes load an exported runtime by filename, without adding the bundle to sys.path.
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rig_command_profile.py")
+    spec = importlib.util.spec_from_file_location("rig_command_profile", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.RigCommandProfile
 
 
 def box_px(box, w: int, h: int) -> tuple[int, int, int, int]:
@@ -70,9 +86,22 @@ def student_view_uint8(rgb_hw3_uint8: np.ndarray, box, out_hw: tuple[int, int]) 
 
 
 class VisionStudentRuntime:
-    def __init__(self, export_dir: str, device: str = "cpu"):
+    def __init__(self, export_dir: str, device: str = "cpu", *, profiled=False, _export_check=False):
         with open(os.path.join(export_dir, "spec.json")) as f:
             self.spec = json.load(f)
+        profile = self.spec.get("command_profile")
+        self._profile = None
+        if bool(profile) != profiled:
+            raise ValueError("Bundle and caller disagree on command shaping. A profiled runtime supplies final arm setpoints.")
+        if profiled:
+            if profile["version"] != "discrete_brake_v1" or self.spec["deploy"]["command_source"] != "runtime":
+                raise ValueError("Unsupported command profile")
+            if not _export_check and not self.spec.get("contract_check", {}).get("pass"):
+                raise ValueError("Incomplete or failed export check")
+            if not (np.isclose(profile["period_s"], 1 / 30) and np.isclose(self.spec["control_hz"], 30)
+                    and 0 < profile["vel_cap_rad_s"] <= 0.5 and 0 < profile["acc_cap_rad_s2"] <= 1.0
+                    and 0 < profile["lead_rad"] <= 0.3 and self.spec["deploy"]["goal_time_periods"] == 3):
+                raise ValueError("Invalid slow rig settings")
         self.device = torch.device(device)
         self.model = torch.jit.load(os.path.join(export_dir, "policy.pt"), map_location=self.device).eval()
         s = self.spec
@@ -108,6 +137,13 @@ class VisionStudentRuntime:
             for name, a in s["actions"].items()
         }
         arm = self._actions.get("arm")
+        if profiled:
+            if arm is None or arm["index"] is None or len(set(arm["index"])) != 6 or arm["relative_step"]:
+                raise ValueError("Profile needs six distinct arm joints with absolute targets")
+            self._profile = _profile_class()(
+                profile["period_s"], profile["vel_cap_rad_s"], profile["acc_cap_rad_s2"],
+                profile["lead_rad"], profile["lower"], profile["upper"],
+            )
         self._anchor = None
         if arm is not None and arm["index"] is not None:
             idx = torch.tensor(arm["index"], dtype=torch.long, device=self.device)
@@ -136,6 +172,10 @@ class VisionStudentRuntime:
         self.reset()
 
     def reset(self) -> None:
+        # Reset only between stationary trials. A fresh observation history at
+        # handover does not reset the command, its velocity or the gripper latch.
+        self._first_command = True
+        self._faulted = False
         self._history: dict[str, torch.Tensor | None] = {t["name"]: None for t in self.terms}
         self.last_action = torch.zeros(self.action_dim, dtype=torch.float32, device=self.device)
         # relative action groups integrate their target from the default pose (the offset)
@@ -214,6 +254,15 @@ class VisionStudentRuntime:
 
     @torch.no_grad()
     def step(self, images: dict[str, np.ndarray], joint_pos, joint_vel) -> dict:
+        if self._profile is not None:
+            if self._faulted:
+                raise RuntimeError("Command fault latched")
+            # Any exception leaves the trial faulted, even if the caller catches it.
+            self._faulted = True
+            for reading in (joint_pos, joint_vel):
+                v = np.asarray(reading, dtype=np.float32)
+                if v.shape != (len(self.joint_names),) or not np.isfinite(v).all():
+                    raise ValueError("Invalid joint observation")
         self._k += 1
         jp = torch.as_tensor(np.asarray(joint_pos, dtype=np.float32), device=self.device)
         if self._q_start is None and self._handover and "arm" in self._actions:
@@ -258,6 +307,16 @@ class VisionStudentRuntime:
                 target = torch.maximum(torch.minimum(target, a["clip"][:, 1]), a["clip"][:, 0])
             out[f"{name}_targets"] = target.cpu().numpy()
             out[f"{name}_joint_names"] = a["names"]
+        if self._profile is not None:
+            if not all(np.isfinite(out[k]).all() for k in ("raw_action", "arm_targets", "gripper_targets")):
+                raise ValueError("Non-finite policy output")
+            q = jp[self._actions["arm"]["index"]].cpu().numpy()
+            if self._first_command:
+                self._profile.reset(q)
+                self._first_command = False
+            out["arm_goal"] = out["arm_targets"]
+            out["arm_targets"] = self._profile.step(out["arm_goal"], q)
+            self._faulted = False
         return out
 
 

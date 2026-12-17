@@ -790,6 +790,15 @@ class DelayedJointPositionActionCfg(JointPositionActionCfg):  # noqa: F405
     control step instead of once per episode."""
 
 
+def command_profile_fault(env, action_name: str = "arm_action") -> torch.Tensor:
+    """End a world whose arm could not issue a valid command."""
+    term = env.action_manager.get_term(action_name)
+    fault = getattr(term, "_cmd_fault", None)
+    if fault is None:
+        return torch.zeros(env.num_envs, device=env.device, dtype=torch.bool)
+    return fault
+
+
 class FirmwareJointPositionAction(JointPositionAction):
     """Joint-position action shaped like the Trossen Arm Controller's move law.
 
@@ -830,6 +839,20 @@ class FirmwareJointPositionAction(JointPositionAction):
         self._cmd = torch.zeros(n, d, device=dev)  # the rate-limited command, as the rig's deploy loop sends it
         self._q_last = torch.zeros(n, d, device=dev)  # the joints' positions at the last command
         self._cmd_move = torch.zeros(n, d, device=dev)  # the command's own move over the last period
+        self._cmd_fault = torch.zeros(n, dtype=torch.bool, device=dev)
+        if cfg.cmd_brake:
+            limits = (self._period, cfg.cmd_vel_cap, cfg.cmd_acc_cap, cfg.cmd_lead)
+            if not all(math.isfinite(x) and x > 0.0 for x in limits):
+                raise ValueError("Braking requires finite positive period, speed, acceleration and lead")
+            if min(cfg.cmd_vel_cap * self._period, cfg.cmd_acc_cap * self._period**2) <= 1e-6:
+                raise ValueError("Arm command increments are too small for float32 braking")
+            if cfg.plan_from_measured:
+                raise ValueError("Braking requires the firmware plan to start from the previous plan")
+            # The tighter action clip applies to goals. A reset outside that clip can move gently inward.
+            self._cmd_hard = self._asset.data.joint_pos_limits.torch[:, self._joint_ids].clone()
+            lower, upper = self._cmd_hard.unbind(-1)
+            if not bool(torch.isfinite(self._cmd_hard).all() & (lower < upper).all()):
+                raise ValueError("Arm braking requires finite, ordered joint bounds")
         self._rel_goal = (
             self._default_target.clone() if self._default_target.dim() == 2 else torch.zeros(n, d, device=dev)
         )
@@ -897,13 +920,10 @@ class FirmwareJointPositionAction(JointPositionAction):
         motion over the last period by at most cmd_acc_cap x period^2; the command never leads the measured
         position by more than cmd_lead.
 
-        With cmd_brake the command is a point-to-point profile instead: its move differs from its own last move by
-        at most cmd_acc_cap x period^2, and is never larger than the move from which slowing by that much each
-        period still ends on the target, so a target that stands still is reached without running past it. A move
-        ``m`` slowed by ``dv`` per period covers ``m (m + dv) / (2 dv)``; the largest ``m`` that fits the distance
-        left is the positive root."""
+        With cmd_brake the acceleration bound applies to successive command increments.
+        Brake toward the lead-limited target and latch a fault on an infeasible step.
+        The matching robot-side law is in scripts/deploy/rig_command_profile.py."""
         q = self._asset.data.joint_pos.torch[:, self._joint_ids]
-        qd = self._asset.data.joint_vel.torch[:, self._joint_ids]
         fresh = self._cmd_fresh
         self._cmd[fresh] = q[fresh]
         self._q_last[fresh] = q[fresh]
@@ -919,18 +939,45 @@ class FirmwareJointPositionAction(JointPositionAction):
                 0.0, 1.0
             )
             step = step * (self.cfg.cmd_zone_scale + (1.0 - self.cfg.cmd_zone_scale) * away)
-        if self.cfg.cmd_brake and self.cfg.cmd_acc_cap > 0.0:
-            dv = self.cfg.cmd_acc_cap * self._period * self._period
-            left = goal - self._cmd
-            reach = torch.clamp(0.5 * (torch.sqrt(dv * dv + 8.0 * dv * left.abs()) - dv), max=step)
-            move = torch.minimum(torch.maximum(left, -reach), reach)
-            move = self._cmd_move + torch.clamp(move - self._cmd_move, -dv, dv)
-            cmd = self._cmd + move
-            cmd = torch.minimum(torch.maximum(cmd, q - self.cfg.cmd_lead), q + self.cfg.cmd_lead)
-            self._cmd_move[:] = cmd - self._cmd
+        if self.cfg.cmd_brake:
+            hard_lo, hard_hi = self._cmd_hard.unbind(-1)
+            lo = torch.maximum(hard_lo, q - self.cfg.cmd_lead)
+            hi = torch.minimum(hard_hi, q + self.cfg.cmd_lead)
+            left = torch.clamp(goal, lo, hi) - self._cmd
+            # Reserve float32 roundoff in the transmitted step and the stopping distance.
+            vmax = self.cfg.cmd_vel_cap * self._period
+            accel = self.cfg.cmd_acc_cap * self._period**2
+            dv, brake = accel - 2.5e-7, accel - 7.5e-7
+            # n discrete moves starting at m cover n*m - n*(n-1)*brake/2.
+            n = torch.ceil((torch.sqrt(1.0 + 8.0 * left.abs() / brake) - 1.0) * 0.5).clamp_min(1.0)
+            reach = torch.clamp(left.abs() / n + (n - 1.0) * (0.5 * brake), max=step)
+            desired = torch.clamp(left, -reach, reach)
+            move = self._cmd_move + torch.clamp(desired - self._cmd_move, -dv, dv)
+            move = torch.clamp(move, -vmax + 2.5e-7, vmax - 2.5e-7)
+            cmd = torch.clamp(self._cmd + move, lo, hi)
+            actual = cmd - self._cmd
+            # Allow an encoder just outside the hard stop by at most one startup increment.
+            # The command itself must stay inside both the hard stop and the lead envelope.
+            bad = (
+                ~torch.isfinite(self.raw_actions)
+                | ~torch.isfinite(goal)
+                | ~torch.isfinite(q)
+                | ~torch.isfinite(actual)
+                | (q < hard_lo - accel)
+                | (q > hard_hi + accel)
+                | (lo > hi)
+                | (actual.abs() > vmax)
+                | ((actual - self._cmd_move).abs() > accel)
+            )
+            self._cmd_fault |= bad.any(dim=1)
+            # Hold only for the faulted world's last simulation step. The runtime refuses to send.
+            hold = torch.clamp(torch.nan_to_num(self._cmd), hard_lo, hard_hi)
+            cmd = torch.where(self._cmd_fault[:, None], hold, cmd)
+            self._cmd_move[:] = torch.where(self._cmd_fault[:, None], 0.0, actual)
             self._q_last[:] = q
             self._cmd[:] = cmd
             return cmd
+        qd = self._asset.data.joint_vel.torch[:, self._joint_ids]
         move = torch.clamp(goal - self._cmd, -step, step)
         # the joint's motion over the last period: its velocity reading at this instant times the period, or, with
         # cmd_acc_from_motion, the change of its position reading since the last command
@@ -980,6 +1027,7 @@ class FirmwareJointPositionAction(JointPositionAction):
         self._target_prev[env_ids] = start
         self._vel[env_ids] = 0.0
         self._cmd_fresh[env_ids] = True
+        self._cmd_fault[env_ids] = False
         self._rel_goal[env_ids] = default
         if self.cfg.binary:
             # the latch starts as the episode starts: closed if the joints stand nearer the closed goal than the open

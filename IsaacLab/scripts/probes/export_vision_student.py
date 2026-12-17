@@ -135,6 +135,17 @@ def main() -> int:
     env_cfg.scene.num_envs = args_cli.num_envs
     env_cfg.seed = 3
     apply_solver_choice(env_cfg, args_cli.solver)
+    braked = getattr(env_cfg.actions.arm_action, "cmd_brake", False)
+    if braked:
+        if not args_cli.rig_standard or args_cli.goal_time_periods != 3 or args_cli.steps < 1:
+            raise SystemExit("A braked rig needs --rig_standard, three firmware periods and a contract check")
+        from isaaclab_tasks.utils.rig_motion import check_training_motion, motion_contract
+
+        run = os.path.join("logs", "rsl_rl", agent_cfg.experiment_name, args_cli.load_run)
+        check_training_motion(env_cfg, os.path.join(run, args_cli.checkpoint))
+        profile = motion_contract(env_cfg)
+        for action in (env_cfg.actions.arm_action, env_cfg.actions.gripper_action):
+            action.goal_time_periods = (3.0, 3.0)
     if not args_cli.rig_standard:
         env_cfg.sim.dt, env_cfg.decimation = BOUNDARY
         env_cfg.sim.render_interval = BOUNDARY[1]
@@ -169,6 +180,9 @@ def main() -> int:
 
     # ---------------------------------------------------------------- export
     os.makedirs(args_cli.out, exist_ok=True)
+    # Invalidate any previous pass before replacing the model in an existing directory.
+    if braked and os.path.exists(os.path.join(args_cli.out, "spec.json")):
+        os.remove(os.path.join(args_cli.out, "spec.json"))
     jit_model = torch.jit.script(model.as_jit().to("cpu"))
     jit_model.save(os.path.join(args_cli.out, "policy.pt"))
 
@@ -290,7 +304,7 @@ def main() -> int:
             raise SystemExit(
                 f"--goal_time_periods {args_cli.goal_time_periods} is outside the trained bracket {(lo, hi)}"
             )
-        if abs(float(arm_term.cmd_lead) - 0.3) > 1e-9:
+        if not braked and abs(float(arm_term.cmd_lead) - 0.3) > 1e-9:
             raise SystemExit(f"the rig loop's lead clamp is 0.3 rad; this task trained with {arm_term.cmd_lead}")
         # the rig loop's per-joint command caps, number for number: the arm's are the limiter's speed cap the policy
         # was trained under; the carriages' command is not shaped in the task, so their cap is one the loop never meets
@@ -298,7 +312,8 @@ def main() -> int:
         spec["velocity_cap_per_joint_rad_s"] = [float(arm_term.cmd_vel_cap)] * n_arm + [10.0] * (
             len(spec["joints"]["names"]) - n_arm
         )
-        seconds = float(u.max_episode_length_s) if args_cli.seconds is None else args_cli.seconds
+        trial_s = float(u.max_episode_length_s) + (args_cli.handover_s if braked else 0.0)
+        seconds = trial_s if args_cli.seconds is None else args_cli.seconds
         delay_range = getattr(arm_term, "delay_range_s", None)
         spec["deploy"] = {
             "acc_cap": float(arm_term.cmd_acc_cap),
@@ -312,6 +327,17 @@ def main() -> int:
             "gripper": "policy",
             "hold_if_gripper_closed": True,
         }
+        if braked:
+            hard = am.get_term("arm_action")._cmd_hard
+            if hard.shape[1:] != (6, 2) or not torch.equal(hard, hard[:1].expand_as(hard)):
+                raise ValueError("Expected the same hard limits on six arm joints in every world")
+            spec["command_profile"] = dict(profile, lower=_plain(hard[0, :, 0]), upper=_plain(hard[0, :, 1]))
+            spec["deploy"]["command_source"] = "runtime"
+            spec["deploy"]["acc_from_motion"] = False
+            shutil.copy(
+                os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "deploy", "rig_command_profile.py"),
+                os.path.join(args_cli.out, "rig_command_profile.py"),
+            )
         if args_cli.handover_s > 0.0:
             if (args_cli.approach_q is None) != (args_cli.approach_s is None):
                 raise SystemExit("--approach_q and --approach_s go together")
@@ -342,7 +368,10 @@ def main() -> int:
     print(f"[export] actions {json.dumps({k: (v['joint_names'], v['slice']) for k, v in actions.items()})}")
 
     # ---------------------------------------------------------------- contract check
-    runtimes = [VisionStudentRuntime(args_cli.out, device="cpu") for _ in range(u.num_envs)]
+    runtimes = [
+        VisionStudentRuntime(args_cli.out, device="cpu", profiled=braked, _export_check=True)
+        for _ in range(u.num_envs)
+    ]
     for rt in runtimes:
         # the check runs the task's own episode, where the policy acts from the first step
         rt._handover = None
@@ -355,12 +384,18 @@ def main() -> int:
 
         def _limit_and_keep(goal):
             seen_goal["arm"] = goal.clone()
-            return limit(goal)
+            cmd = limit(goal)
+            if braked:
+                seen_goal["cmd"] = cmd.clone()
+                if bool(arm_action._cmd_fault.any()):
+                    raise RuntimeError("Invalid simulated arm command")
+            return cmd
 
         arm_action._limit_command = _limit_and_keep
     obs = env.get_observations()
     worst = 0.0
     worst_target, latch_mismatch, latch_changes, latch_prev = 0.0, 0, 0, None
+    worst_command = 0.0
     steps_done = 0
     with torch.inference_mode():
         for t in range(args_cli.steps):
@@ -392,12 +427,22 @@ def main() -> int:
                 err = float(np.abs(out["raw_action"] - a_sim[i].cpu().numpy()).max())
                 if t < 3 and i == 0 and cams:
                     print(f"[export] step {t} env 0: action err {err:.2e}")
+                if not np.isfinite(err):
+                    raise ValueError("Non-finite action in export verification")
                 worst = max(worst, err)
                 outs.append(out)
+            # Compare inference above. Drive both stateful limiters with identical raw
+            # actions so small CPU/GPU inference differences cannot accumulate across steps.
+            if braked:
+                a_sim = torch.as_tensor(np.stack([o["raw_action"] for o in outs]), device=u.device)
             obs, _, dones, _ = env.step(a_sim)
             if args_cli.rig_standard:
                 if "arm" in seen_goal:
-                    rt_goal = torch.as_tensor(np.stack([o["arm_targets"] for o in outs]), device=u.device)
+                    key = "arm_goal" if braked else "arm_targets"
+                    rt_goal = torch.as_tensor(np.stack([o[key] for o in outs]), device=u.device)
+                    if braked:
+                        target = torch.as_tensor(np.stack([o["arm_targets"] for o in outs]), device=u.device)
+                        worst_command = max(worst_command, float((target - seen_goal["cmd"]).abs().max()))
                     worst_target = max(worst_target, float((rt_goal - seen_goal["arm"]).abs().max()))
                 if getattr(grip_action.cfg, "binary", False):
                     live = ~(dones > 0)
@@ -409,7 +454,10 @@ def main() -> int:
                     latch_prev = sim_closed.clone()
             steps_done = t + 1
             if bool((dones > 0).any()):
-                break
+                if not braked:
+                    break
+                for i in (dones > 0).flatten().nonzero().flatten().tolist():
+                    runtimes[i].reset()
     ok = worst <= args_cli.tol
     print(
         f"[export] contract check over {steps_done} steps x {u.num_envs} envs: "
@@ -434,6 +482,10 @@ def main() -> int:
             }
         )
         ok = ok and ok_target and ok_latch
+        if braked:
+            print(f"[export] max post-limiter arm command error {worst_command:.2e} rad")
+            spec["contract_check"]["max_abs_command_error_rad"] = worst_command
+            ok = ok and worst_command <= 2e-5 and steps_done == args_cli.steps
         spec["contract_check"]["pass"] = ok
     with open(os.path.join(args_cli.out, "spec.json"), "w") as f:
         json.dump(spec, f, indent=1)

@@ -15,6 +15,8 @@ from the goal, the arm's distance from the pose a zero action commands, and the 
 the end: how many worlds latched the task's success and when, and how many ended early by each termination, with how
 many of those had already succeeded. Printed as medians and
 quantiles over the worlds whose first episode is still running; the count that ended early is reported.
+The success_at_end count requires a live first episode with the board clamped at the goal for the final 30
+policy steps. The slow profile includes a final measurement one step before timeout by default.
 
 A root rise with no tilt is a lift; a root rise equal to (pinch height above the root) x (1 - cos tilt) is a rotation
 about the pinch with no lift.
@@ -52,7 +54,9 @@ parser.add_argument(
 )
 parser.add_argument("--num_envs", type=int, default=128)
 parser.add_argument("--bank", type=float, default=1.0, help="share of worlds starting at the pre-grasp")
-parser.add_argument("--times", type=float, nargs="+", default=[1.0, 2.0, 3.0, 5.0, 7.0, 9.5])
+parser.add_argument(
+    "--times", type=float, nargs="+", help="measurement times in seconds including handover (overrides all defaults)"
+)
 parser.add_argument(
     "--held_level", type=int, nargs="+", default=None, help="worlds start from these levels of the held-start file"
 )
@@ -176,11 +180,21 @@ def main() -> int:
         print(f"[board-extract] placement errors at {placement_frac} of the task's own; rescaled: {scaled}", flush=True)
         if args_cli.seed is not None:
             env_cfg.seed = args_cli.seed
+        braked = bool(getattr(env_cfg.actions.arm_action, "cmd_brake", False))
+        if braked and not args_cli.zero_policy:
+            from isaaclab_tasks.utils.rig_motion import check_training_motion
+
+            check_training_motion(env_cfg, args_cli.checkpoint)
+        slow = os.environ.get("S2R_RIG_PROFILE") == "slow"
+        if slow and args_cli.handover_s > 0.0:
+            # Leave the full training horizon for the policy after the approach from home.
+            env_cfg.episode_length_s += args_cli.handover_s
         env = gym.make(args_cli.task, cfg=env_cfg)
         u = env.unwrapped
         dev = u.device
         env_w = RslRlVecEnvWrapper(env)
         teacher_adapter = None
+        feed = None
         if args_cli.zero_policy:
             am0 = u.action_manager
             names0 = list(am0.active_terms)
@@ -310,7 +324,8 @@ def main() -> int:
             rt_module_spec.loader.exec_module(rt_module)
             VisionStudentRuntime = rt_module.VisionStudentRuntime
 
-            runtimes = [VisionStudentRuntime(args_cli.runtime_bundle, device="cpu") for _ in range(n)]
+            rt_kwargs = {"profiled": True} if braked else {}
+            runtimes = [VisionStudentRuntime(args_cli.runtime_bundle, device="cpu", **rt_kwargs) for _ in range(n)]
             rt_joint_ids = [u.scene["robot"].joint_names.index(name) for name in bundle_spec["joints"]["names"]]
             rt_zero_vel = [0.0] * len(rt_joint_ids)
         obs = env_w.get_observations()
@@ -332,7 +347,14 @@ def main() -> int:
                 device=dev,
             )
             group = torch.tensor([st["level"] for st in level], device=dev)[torch.cdist(key, ref).argmin(dim=1)]
-        marks = {int(round(t / u.step_dt)): t for t in args_cli.times}
+        times = args_cli.times if args_cli.times is not None else [1.0, 2.0, 3.0, 5.0, 7.0, 9.5]
+        marks = {int(round(t / u.step_dt)): t for t in times}
+        if slow and args_cli.times is None:
+            # A timeout would replace the final state with a new episode.
+            last_step = u.max_episode_length - 1
+            marks = {k: t for k, t in marks.items() if k < last_step}
+            marks[last_step] = round(last_step * float(u.step_dt), 6)
+        steps = max(marks)
         report = {"checkpoint": args_cli.checkpoint, "bank": args_cli.bank, "num_envs": n, "times": {}}
         arm_term = u.action_manager.get_term("arm_action")
         report["physics"] = {
@@ -349,7 +371,8 @@ def main() -> int:
         print(f"[board-extract] physics: {json.dumps(report['physics'])}", flush=True)
         # the command delay each world's first episode runs under, when the task draws one per episode
         delay0 = None if getattr(arm_term, "_delay_env", None) is None else arm_term._delay_env.squeeze(1).clone()
-        success = u.command_manager.get_term("object_pose")._succeeded
+        object_pose = u.command_manager.get_term("object_pose")
+        success = object_pose._succeeded
         ever_success = torch.zeros(n, dtype=torch.bool, device=dev)
         # how each world's first episode ended before the last mark, and whether it had already latched a success
         tm = u.termination_manager
@@ -363,7 +386,14 @@ def main() -> int:
         h1 = h0 + am1.action_term_dim[names1.index("gripper_action")]
         # wall time of the simulation's control steps under the policy, with the device drained on both sides
         step_wall, step_count = 0.0, 0
-        for step in range(1, max(marks) + 1):
+        audit = None
+        if braked:
+            from rig_motion_audit import MotionAudit
+
+            audit = MotionAudit(u)
+        # A run with fewer than 30 policy steps cannot demonstrate sustained success.
+        success_at_end = torch.full_like(alive, steps - handover >= 30)
+        for step in range(1, steps + 1):
             with torch.inference_mode():
                 if teacher_adapter is not None and step == handover + 1:
                     # what drove the episode up to the policy's first step is the teacher's own past
@@ -372,6 +402,7 @@ def main() -> int:
                 if step <= handover:
                     act = torch.zeros_like(act)
                     act[:, h0:h1] = 2.0
+                targets = None
                 if runtimes is not None:
                     jp = u.scene["robot"].data.joint_pos.torch[:, rt_joint_ids].cpu().numpy()
                     if step == 1:
@@ -385,10 +416,16 @@ def main() -> int:
                             f" the farthest world's joints {[round(float(v), 4) for v in jp[rt_worst_world]]}",
                             flush=True,
                         )
-                    act_rt = torch.as_tensor(
-                        np.stack([rt.step({}, jp[i], rt_zero_vel)["raw_action"] for i, rt in enumerate(runtimes)]),
-                        device=dev,
-                    )
+                    raw = np.zeros(tuple(act.shape), dtype=np.float32)
+                    if braked:
+                        targets = np.zeros((n, 6), dtype=np.float32)
+                    # The bundle keeps its own controller state. Never advance it across an automatic reset.
+                    for i in np.flatnonzero(alive.cpu().numpy()):
+                        output = runtimes[i].step({}, jp[i], rt_zero_vel)
+                        raw[i] = output["raw_action"]
+                        if braked:
+                            targets[i] = output["arm_targets"]
+                    act_rt = torch.as_tensor(raw, device=dev)
                     if bool(alive.any()):
                         key = "handover" if step <= handover else "policy"
                         rt_worst[key] = max(rt_worst[key], float((act_rt - act)[alive].abs().max()))
@@ -401,6 +438,8 @@ def main() -> int:
                 if step > handover:
                     step_wall += time.perf_counter() - t_step
                     step_count += 1
+                if audit is not None:
+                    audit.observe(alive, targets)
             now_p, now_q = rack.data.root_pos_w.torch.clone(), rack.data.root_quat_w.torch.clone()
             moved_lin = torch.linalg.vector_norm(now_p - prev_p, dim=-1)
             q_sign = torch.where((now_q * prev_q).sum(dim=-1, keepdim=True) < 0.0, -1.0, 1.0)
@@ -410,6 +449,10 @@ def main() -> int:
             zero_n = torch.zeros_like(moved_lin)
             # the step that ends a world's episode is left out: after it the rack's state is the next episode's
             live = alive & ~dones.bool()
+            if step > steps - 30:
+                # The command's hold counter resets as soon as the pinch point leaves the goal.
+                held = std.object_held(u, "pad_object_contact", 0.01, "clamp") > 0.5
+                success_at_end &= live & held & (object_pose._success_hold > 0)
             path_lin += torch.where(live, moved_lin, zero_n)
             path_ang += torch.where(live, moved_ang, zero_n)
             step_bill = torch.where(live, rm._step_reward[:, push_idx] * u.step_dt / push_weight, zero_n)
@@ -422,7 +465,7 @@ def main() -> int:
             vel_ang += torch.where(
                 live, torch.linalg.vector_norm(rack.data.root_ang_vel_w.torch, dim=-1) * u.step_dt, zero_n
             )
-            if step == max(marks):
+            if step == steps:
                 sums_at_end = {
                     name: rm._episode_sums[name][live].mean().item() for name in rm.active_terms if live.any()
                 }
@@ -446,6 +489,10 @@ def main() -> int:
                         row[key] = [round(float(x), 4) for x in qs]
                     report["times"].setdefault(str(marks[step]), []).append(row)
                     print(f"[board-extract] t={marks[step]:.1f}s {json.dumps(row)}", flush=True)
+        report["policy_steps"] = step_count
+        report["success_at_end"] = int(success_at_end.sum())
+        report["motion"] = audit.report() if audit is not None else {}
+        print(f"[board-extract] success at end: {report['success_at_end']}/{n}, motion: {report['motion']}", flush=True)
         report["success_latched"] = {
             int(g): [int((ever_success & (group == g)).sum()), int((group == g).sum())]
             for g in sorted(set(group.tolist()))

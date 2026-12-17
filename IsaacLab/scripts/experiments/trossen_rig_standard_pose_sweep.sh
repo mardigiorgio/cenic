@@ -19,7 +19,7 @@ cd "$(dirname "$0")/../.."
 export OMNI_KIT_ACCEPT_EULA=YES
 export VIRTUAL_ENV="${VIRTUAL_ENV:-$PWD/../.venv}"
 export TROSSEN_RAILS=1 PXR_WORK_THREAD_LIMIT=1 ICF_MAX_RIGID_CONTACT=1024
-export S2R_CMD_VEL_CAP="${S2R_CMD_VEL_CAP:-1.0}" S2R_CMD_ACC_CAP="${S2R_CMD_ACC_CAP:-4.0}" S2R_GRIP_BINARY="${S2R_GRIP_BINARY:-1}"
+source scripts/experiments/trossen_rig_profile.sh
 unset S2R_ARM_RELATIVE_STEP S2R_DEV_VIDEO S2R_DEV_VIDEO_NUM_ENVS S2R_TREE_RAMP_DONE_ITERS
 TASK=${TASK:?TASK=board or TASK=tree}
 CKPT=${CKPT:?CKPT=<checkpoint file>}
@@ -36,7 +36,8 @@ if [ "$TASK" = "tree" ]; then
   GOAL="--goal_from_perception"
 else
   PROBE=probe_board_policy_extract.py
-  BASE=(--bank 0.0 --handover_s 5.0 --times 5.0 8.0 10.0 13.5)
+  BASE=(--bank 0.0 --handover_s 5.0)
+  if [ "$S2R_RIG_PROFILE" = legacy ]; then BASE+=(--times 5.0 8.0 10.0 13.5); fi
   GOAL=""
 fi
 # cell name | feed options. The camera delivers a frame every control step at best (30 Hz), so a delay of n steps is

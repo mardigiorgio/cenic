@@ -133,7 +133,9 @@ TREE_MASS_RAMP_ITERS = (-_RAMP_DONE, int(800 * _CURR) - _RAMP_DONE)
 # is charged for every try and stops trying. The tree therefore starts at a mass the arm cannot move (in units of the
 # authored body's mass, as TREE_MASS_SCALE) and comes down to the real bracket only as the hang from the table
 # succeeds. S2R_TREE_DIFFICULTY is where a resumed run takes the difficulty up again (0 the heavy tree, 1 the real).
-HANG_TREE_MASS_SCALE_START = (20.0, 30.0)
+# Favor a light free-standing tree from the first attempt. Legacy reproductions keep the old mass ramp.
+_SLOW_RIG = os.environ.get("S2R_RIG_PROFILE") == "slow"
+HANG_TREE_MASS_SCALE_START = (0.55 / TREE_MASS_KG, 1.0 / TREE_MASS_KG) if _SLOW_RIG else (20.0, 30.0)
 HANG_TREE_DIFFICULTY_INITIAL = float(os.environ.get("S2R_TREE_DIFFICULTY", "0.0"))
 TREE_TOPPLE_RAMP_ITERS = (int(300 * _CURR), int(700 * _CURR))
 TREE_BASE_FRICTION = (0.3, 0.8)
@@ -395,6 +397,7 @@ HANG_HOME_STD_FINE = 0.5
 # Home counts as reached within HANG_HOME_TOL [rad, joint-space norm] (the logged share of episodes ending hung and
 # home).
 HANG_HOME_TOL = 0.2
+_HANG_SUCCESS_SOURCE = "reward:hung._stable" if _SLOW_RIG else "reward:hung"
 # The hang's at-rest test bounds the mug's speed [m/s]. A mug let go on the branch swings about it like a pendulum,
 # and nothing in the contact model damps that swing within an episode: the bound admits the swing of a mug that
 # stays on the branch and still rejects one in flight (free fall passes it within one control step).
@@ -703,7 +706,7 @@ class TrossenMugHangStdEnvCfg(TrossenMugHangEnvCfg):
             arm.cmd_zone_radii, arm.cmd_zone_scale = HANG_SLOW_ZONE[:2], HANG_SLOW_ZONE[2]
         # front-right view: the mug's mark, the tree and its branch, the arm reaching across
         apply_dev_video_camera(self, eye=(0.8, -0.55, 0.55), lookat=(0.05, -0.05, 0.15))
-        self.episode_length_s = 16.0
+        self.episode_length_s = 20.0 if _SLOW_RIG else 16.0
         # The mug stands on its mark turned by HANG_MUG_YAW_OFFSET_DEG from the lift's yaw: with the rim pinch on the
         # wall this side of the handle, the carried mug meets the branch handle-first without a half turn of the wrist
         # that would end on joint 5's limit.
@@ -711,6 +714,12 @@ class TrossenMugHangStdEnvCfg(TrossenMugHangEnvCfg):
         yaw = 2.0 * math.atan2(rot[2], rot[3]) + math.radians(HANG_MUG_YAW_OFFSET_DEG)
         self.scene.object.init_state.rot = [0.0, 0.0, math.sin(yaw / 2.0), math.cos(yaw / 2.0)]
         self.rewards = HangStdRewardsCfg()
+        if _SLOW_RIG:
+            self.rewards.carry_insert.params["branch_radius"] = _GOAL_BRANCH_COL[2]
+            self.rewards.hung.params.update(home_cfg=_ARM_JOINTS, home_tol=HANG_HOME_TOL)
+            self.rewards.progress.params["boundary_safe"] = True
+        if getattr(self.actions.arm_action, "cmd_brake", False):
+            self.rewards.early_termination.params["term_keys"].append("command_fault")
         self.terminations.task_complete = None
         self.terminations.tree_toppled.params = {"max_tilt": HANG_TREE_TILT_LIMIT, "max_shift": HANG_TREE_SHIFT_LIMIT}
         if HANG_TREE_LIMIT_FROM_PLACEMENT:
@@ -722,7 +731,7 @@ class TrossenMugHangStdEnvCfg(TrossenMugHangEnvCfg):
             func=std.success_gated_difficulty,
             params={
                 "attr": "_tree_difficulty",
-                "success_source": "reward:hung",
+                "success_source": _HANG_SUCCESS_SOURCE,
                 "exclude_started": "_held_started",
                 "initial": HANG_TREE_DIFFICULTY_INITIAL,
             },
@@ -739,7 +748,7 @@ class TrossenMugHangStdEnvCfg(TrossenMugHangEnvCfg):
                         "end_weight": -1e-1,
                         "success_threshold": 0.25,
                         "ramp_steps": 4800,
-                        "success_source": "reward:hung",
+                        "success_source": _HANG_SUCCESS_SOURCE,
                     },
                 ),
             )
@@ -818,7 +827,7 @@ class TrossenMugHangStdEnvCfg(TrossenMugHangEnvCfg):
                     "end_weight": -HANG_SLIP_COST,
                     "success_threshold": 0.25,
                     "ramp_steps": 4800,
-                    "success_source": "reward:hung",
+                    "success_source": _HANG_SUCCESS_SOURCE,
                     "exclude_started": "_held_started",
                 },
             )
@@ -860,7 +869,7 @@ class TrossenMugHangStdEnvCfg(TrossenMugHangEnvCfg):
                             "end_weight": -HANG_TREE_LOAD_COST,
                             "success_threshold": 0.25,
                             "ramp_steps": 4800,
-                            "success_source": "reward:hung",
+                            "success_source": _HANG_SUCCESS_SOURCE,
                             "exclude_started": "_held_started",
                             "not_before_step": HANG_TREE_LOAD_NOT_BEFORE_IT * STANDARD_HANG_STEPS_PER_ITERATION,
                             "stages": tuple(
@@ -902,7 +911,7 @@ class TrossenMugHangStdEnvCfg(TrossenMugHangEnvCfg):
                         "end_weight": -HANG_APPROACH_SPEED_COST_PER_M,
                         "success_threshold": 0.25,
                         "ramp_steps": 4800,
-                        "success_source": "reward:hung",
+                        "success_source": _HANG_SUCCESS_SOURCE,
                         "exclude_started": "_held_started",
                         "not_before_step": HANG_APPROACH_NOT_BEFORE_IT * STANDARD_HANG_STEPS_PER_ITERATION,
                     },
@@ -914,7 +923,7 @@ class TrossenMugHangStdEnvCfg(TrossenMugHangEnvCfg):
                 func=std.success_paced_stages,
                 params={
                     "attrs": HANG_STAGE_ATTRS,
-                    "success_source": "reward:hung",
+                    "success_source": _HANG_SUCCESS_SOURCE,
                     "exclude_started": "_held_started",
                     "initial": HANG_STAGE_INITIAL,
                 },
@@ -922,8 +931,14 @@ class TrossenMugHangStdEnvCfg(TrossenMugHangEnvCfg):
         # the task's own success rate: the episodes that started at the pre-grasp, not the recorded ones
         self.curriculum.task_success = CurrTerm(
             func=std.start_filtered_success_rate,
-            params={"success_source": "reward:hung", "exclude_started": "_held_started"},
+            params={"success_source": _HANG_SUCCESS_SOURCE, "exclude_started": "_held_started"},
         )
+        if _SLOW_RIG:
+            # Count only the table starts that still meet the condition at episode end.
+            self.curriculum.task_done = CurrTerm(
+                func=std.start_filtered_success_rate,
+                params={"success_source": "reward:hung._home_stable", "exclude_started": "_held_started"},
+            )
 
 
 @configclass

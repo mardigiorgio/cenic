@@ -26,7 +26,7 @@ from isaaclab.utils.math import quat_apply, quat_apply_inverse, quat_inv, quat_m
 
 from ..trossen_mug_lift import standard_rewards as std
 from ..trossen_mug_lift.mdp import _finite, _pad_force_mags, mug_rim_ee_distance
-from .mdp import _LOOP_CENTER_B, _geometry_like, branch_frame, branch_through_handle, tree_tilt
+from .mdp import _HANDLE_X, _HANDLE_Z, _LOOP_CENTER_B, _geometry_like, branch_frame, branch_through_handle, tree_tilt
 
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
@@ -154,6 +154,7 @@ def carry_insert_value(
     branch_axis_env,
     approach: float = 0.015,
     tree_cfg: SceneEntityCfg = SceneEntityCfg("tree"),
+    branch_radius: float = 0.0,
 ) -> torch.Tensor:
     """The carry to the branch and the threading as two stages, from the mug's and the tree's poses alone.
 
@@ -161,11 +162,9 @@ def carry_insert_value(
     0.25 of a fine 1 - tanh(d / std), in [0, 1]. Stage 2, the insertion (the staged dense reward of ManiSkill's peg
     insertion: the number of stages done plus the current stage's share): 1 plus the share of the way covered along
     the branch axis from ``approach`` before the pre-insertion station ``s_start`` to the held depth ``s_end``, times
-    how well the handle loop is lined up with the branch. The line-up is full with the loop's centre within
-    ``lateral_tol`` of the axis and the loop face-on beyond ``face_on_min``, and falls linearly to nothing at twice
-    the tolerance and at twice the face-on shortfall, so the stage has no edge to fall off. The value is the larger
-    of the two stages: it rises all the way from the carry through the station to the held depth, so no pose short
-    of the held depth is a place to stay."""
+    how well the handle loop is lined up with the branch. A positive ``branch_radius`` scores clearance along
+    the opening's two axes using the projected cylinder. Zero retains the original flat ``lateral_tol``
+    and maximum of the two stages for existing policies."""
     distance = pre_insert_keypoint_distance(env, target_pose_env, keypoints, tree_cfg)
     carry = 0.75 * (1.0 - torch.tanh(distance / std_coarse)) + 0.25 * (1.0 - torch.tanh(distance / std_fine))
     obj = env.scene["object"]
@@ -174,6 +173,34 @@ def carry_insert_value(
     loop = p + quat_apply(q, _geometry_like(_LOOP_CENTER_B, p).expand_as(p))
     b0, ax = branch_frame(env, branch_base_env, branch_axis_env, p)
     along = ((loop - b0) * ax).sum(dim=-1)
+    if branch_radius > 0.0:
+        # Express the projected cylinder at the handle plane in mug coordinates.
+        # This scores the line of approach before the tip reaches the opening.
+        d = quat_apply_inverse(q, ax)
+        r = quat_apply_inverse(q, b0 - p)
+        dy = d[:, 1:2]
+        safe_dy = torch.where(dy.abs() > 1e-6, dy, torch.ones_like(dy))
+        crossing = r - d * (r[:, 1:2] / safe_dy)
+        projected = branch_radius * torch.sqrt(1.0 + (d[:, ::2] / safe_dy).square())
+        opening = _geometry_like((_HANDLE_X, _HANDLE_Z), p)
+        centre = opening.mean(dim=1)
+        half = 0.5 * (opening[:, 1] - opening[:, 0])
+        room = half - projected
+        # One unit is the available centre travel to first contact on that axis.
+        # Reward centring throughout the opening, with a steep falloff beyond contact.
+        offset = (crossing[:, ::2] - centre) / room.clamp_min(1e-6)
+        error = offset.square().sum(dim=1).clamp_max(20.0)
+        aperture = (room / (half - branch_radius).clamp_min(1e-6)).clamp(0.0, 1.0).prod(dim=1)
+        fit = aperture * torch.exp(-0.5 * error * (1.0 + error))
+        # Blend into the insertion reward instead of dropping the carry signal on a miss.
+        entry = s_start + approach
+        depth = ((entry - along) / (entry - s_end)).clamp(0.0, 1.0)
+        width = max(approach, 1e-6)
+        window = ((entry - along) / width).clamp(0.0, 1.0) * ((along - s_end + approach) / width).clamp(0.0, 1.0)
+        angle = (1.0 + (dy[:, 0].abs() - face_on_min) / (1.0 - face_on_min)).clamp(0.0, 1.0)
+        weight = window * angle
+        return torch.lerp(carry, 1.0 + depth, fit * weight.square() * (3.0 - 2.0 * weight))
+
     lateral = torch.linalg.vector_norm(loop - (b0 + along.unsqueeze(-1) * ax), dim=-1)
     normal = quat_apply(q, _geometry_like((0.0, 1.0, 0.0), p).expand_as(p))
     face_on = (normal * ax).sum(dim=-1).abs()
@@ -204,6 +231,7 @@ def hang_carry_insert(
     branch_axis_env,
     approach: float = 0.015,
     tree_cfg: SceneEntityCfg = SceneEntityCfg("tree"),
+    branch_radius: float = 0.0,
 ):
     """:func:`carry_insert_value`, paid while the mug is lifted and held."""
     value = carry_insert_value(
@@ -220,6 +248,7 @@ def hang_carry_insert(
         branch_axis_env,
         approach,
         tree_cfg,
+        branch_radius=branch_radius,
     )
     paid = std.object_lifted_held(env, minimal_height, sensor_name, threshold, gate)
     return _finite(paid * value)
@@ -336,16 +365,19 @@ def _loop_kernel(env, std_m: float, branch_base_env, branch_axis_env, s_range=_S
 class hang_progress_potential(ManagerTermBase):
     """Potential-based shaping of the approach to the branch and the threading: Phi = w_pre * loop kernel (while the
     mug is held or threaded) + w_thread * threaded, and each step pays gamma * Phi - Phi_prev, divided by the step
-    time so the weights are return per unit of potential. Telescoping, it leaves the optimal policy unchanged."""
+    time so the weights are return per unit of potential. With ``boundary_safe``, the first step initializes the
+    potential without payment and a failed episode ends at zero potential."""
 
     def __init__(self, cfg, env: ManagerBasedRLEnv):
         super().__init__(cfg, env)
         self._phi_prev = torch.zeros(env.num_envs, device=env.device)
+        self._fresh = torch.ones(env.num_envs, dtype=torch.bool, device=env.device)
 
     def reset(self, env_ids=None):
         if env_ids is None:
             env_ids = slice(None)
         self._phi_prev[env_ids] = 0.0
+        self._fresh[env_ids] = True
 
     def __call__(
         self,
@@ -360,6 +392,7 @@ class hang_progress_potential(ManagerTermBase):
         branch_base_env,
         branch_axis_env,
         s_range=_S_RANGE,
+        boundary_safe: bool = False,
     ) -> torch.Tensor:
         threaded = _threaded(env, branch_base_env, branch_axis_env, s_range)
         held = std.object_held(env, sensor_name, threshold, gate)
@@ -367,7 +400,14 @@ class hang_progress_potential(ManagerTermBase):
         phi = _finite(
             w_pre * engaged * _loop_kernel(env, std_m, branch_base_env, branch_axis_env, s_range) + w_thread * threaded
         )
-        shaped = (gamma * phi - self._phi_prev) / env.step_dt
+        if boundary_safe:
+            # Match outcome guidance. Do not pay for a recorded start or for the
+            # potential left on a true failure. Time limits still bootstrap.
+            phi = torch.where(env.termination_manager.terminated, 0.0, phi)
+            shaped = torch.where(self._fresh, 0.0, gamma * phi - self._phi_prev) / env.step_dt
+            self._fresh[:] = False
+        else:
+            shaped = (gamma * phi - self._phi_prev) / env.step_dt
         self._phi_prev[:] = phi
         return shaped
 
@@ -375,13 +415,17 @@ class hang_progress_potential(ManagerTermBase):
 class hung_released(ManagerTermBase):
     """1 while the mug hangs: the branch threads the handle, no pad touches the mug, the mug is at rest and rests on
     the tree, and the tree stands upright. Held for ``hold_steps`` consecutive steps it latches a success, logged per
-    finished episode as Metrics/hang_success and read by the success-gated curricula. ``_holds`` is the condition of
-    the current step, for the terms that pay only while the hang stands."""
+    finished episode as Metrics/hang_success. The current step is available as ``_holds``.
+    ``_stable`` requires the full hold window now. With ``home_cfg``, ``_home_stable`` also requires
+    the arm to have remained home throughout that same window."""
 
     def __init__(self, cfg, env: ManagerBasedRLEnv):
         super().__init__(cfg, env)
         self._count = torch.zeros(env.num_envs, device=env.device)
         self._succeeded = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+        self._stable = torch.zeros_like(self._succeeded)
+        self._home_stable = torch.zeros_like(self._succeeded)
+        self._home_count = torch.zeros_like(self._count)
         self._holds = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
 
     def reset(self, env_ids=None):
@@ -390,6 +434,9 @@ class hung_released(ManagerTermBase):
         self._env.extras.setdefault("log", {})["Metrics/hang_success"] = float(self._succeeded[env_ids].float().mean())
         self._count[env_ids] = 0.0
         self._succeeded[env_ids] = False
+        self._stable[env_ids] = False
+        self._home_stable[env_ids] = False
+        self._home_count[env_ids] = 0.0
         self._holds[env_ids] = False
 
     def __call__(
@@ -404,6 +451,8 @@ class hung_released(ManagerTermBase):
         branch_base_env,
         branch_axis_env,
         s_range=_S_RANGE,
+        home_cfg: SceneEntityCfg | None = None,
+        home_tol: float = 0.2,
     ) -> torch.Tensor:
         obj = env.scene["object"]
         released = (_pad_force_mags(env, sensor_name) < threshold).all(dim=1)
@@ -415,6 +464,16 @@ class hung_released(ManagerTermBase):
         )
         self._count = torch.where(hung, self._count + 1.0, torch.zeros_like(self._count))
         self._succeeded |= self._count >= hold_steps
+        # Count a success for the curriculum only if the most recent full hold window
+        # survives through the episode's last step. Keep the original latch for one-off payments.
+        self._stable = (self._count >= hold_steps) & ~env.termination_manager.terminated
+        if home_cfg is not None:
+            robot = env.scene[home_cfg.name]
+            pos = robot.data.joint_pos.torch[:, home_cfg.joint_ids]
+            home = robot.data.default_joint_pos.torch[:, home_cfg.joint_ids]
+            at_home = torch.linalg.vector_norm(pos - home, dim=-1) < home_tol
+            self._home_count = torch.where(hung & at_home, self._home_count + 1.0, 0.0)
+            self._home_stable = self._stable & (self._home_count >= hold_steps)
         self._holds = hung
         return hung.float()
 
