@@ -5,18 +5,19 @@
 
 """How a trained board-pick policy moves the board: straight up, or tilted about the pinch.
 
-The board pick (IsaacContrib-BoardPick-Trossen-v0) with a checkpoint's deterministic policy, observation noise off,
+The board pick (IsaacContrib-BoardPick-Trossen-v0) with the PPO mean action by default, observation noise off,
 every world from the pre-grasp start (``--bank 1``), from home (``--bank 0``) or from one level of the held-start file
 (``--held_level``). At ``--times`` seconds of the first
 episode, per world: the board root's rise above its spawn height, the board's in-plane tilt (rotation about its
 thickness axis, the free axis of a two-pad pinch), the TCP's position along the board's length in the board frame (0 =
-above the centre of mass), whether both pads clamp, the rack's tilt and horizontal shift, the board centre's offset
+above the centre of mass), whether both pads clamp, the rack's tilt and horizontal shift, the board pinch point's offset
 from the goal, the arm's distance from the pose a zero action commands, and the size of the policy's last action. At
 the end: how many worlds latched the task's success and when, and how many ended early by each termination, with how
 many of those had already succeeded. Printed as medians and
 quantiles over the worlds whose first episode is still running; the count that ended early is reported.
 The success_at_end count requires a live first episode with the board clamped at the goal for the final 30
-policy steps. The slow profile includes a final measurement one step before timeout by default.
+policy steps. The slow profile requires both pad footprints to be on the board with force on each side.
+It includes a final measurement one step before timeout by default.
 
 A root rise with no tilt is a lift; a root rise equal to (pinch height above the root) x (1 - cos tilt) is a rotation
 about the pinch with no lift.
@@ -53,6 +54,7 @@ parser.add_argument(
     "--zero_policy", action="store_true", help="zero arm action and an open gripper instead of a checkpoint"
 )
 parser.add_argument("--num_envs", type=int, default=128)
+parser.add_argument("--stochastic", action="store_true", help="sample the PPO teacher's exploration distribution")
 parser.add_argument("--bank", type=float, default=1.0, help="share of worlds starting at the pre-grasp")
 parser.add_argument(
     "--times", type=float, nargs="+", help="measurement times in seconds including handover (overrides all defaults)"
@@ -136,16 +138,24 @@ def main() -> int:
     from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper, filter_unsupported_rsl_rl_kwargs
 
     from isaaclab_tasks.contrib.trossen_mug_lift import standard_rewards as std
+    from isaaclab_tasks.contrib.trossen_mug_lift.mdp import _pad_force_mags
+    from isaaclab_tasks.contrib.trossen_plate_rack.mdp import board_pad_geometry, board_pad_grip
     from isaaclab_tasks.contrib.trossen_plate_rack.trossen_plate_rack_env_cfg import (
+        BOARD_EXTRACTED_RISE,
         BOARD_GOAL,
         BOARD_HELD_STARTS_PATH,
         BOARD_PINCH_POINT,
+        BOARD_SIZE,
         BOARD_SPAWN,
     )
     from isaaclab_tasks.utils.hydra import resolve_task_config
     from isaaclab_tasks.utils.physics_presets import apply_solver_choice
 
+    if args_cli.stochastic and (args_cli.runtime_bundle or args_cli.zero_policy or args_cli.policy == "teacher"):
+        parser.error("--stochastic is for PPO checkpoints only")
     env_cfg, agent_cfg = resolve_task_config(args_cli.task, "rsl_rl_cfg_entry_point")
+    if args_cli.stochastic and agent_cfg.class_name == "DistillationRunner":
+        parser.error("--stochastic requires a PPO checkpoint")
     with launch_simulation(env_cfg, args_cli):
         n = args_cli.num_envs
         env_cfg.scene.num_envs = n
@@ -254,7 +264,13 @@ def main() -> int:
             q_arm = u.scene["robot"].data.joint_pos.torch[:, arm._joint_ids]
             # the goal is measured at the board's pinch point, as the task's success is
             pinch = p + quat_apply(q, torch.tensor(BOARD_PINCH_POINT, device=dev).expand(n, 3))
+            clearance, depth, skew, gap, _ = board_pad_geometry(u, BOARD_SIZE)
             return {
+                "pad_edge_clearance_mm": 1000 * clearance,
+                "pad_center_depth_mm": 1000 * depth,
+                "pad_face_skew_mm": 1000 * skew,
+                "pad_face_gap_mm": 1000 * gap,
+                "weaker_pad_force_N": _pad_force_mags(u, "pad_object_contact").amin(dim=1),
                 "board_moved_m": torch.linalg.vector_norm(p - torch.tensor(BOARD_SPAWN, device=dev), dim=-1),
                 "goal_distance_m": torch.linalg.vector_norm(pinch - torch.tensor(BOARD_GOAL, device=dev), dim=-1),
                 "goal_offset_x_m": pinch[:, 0] - BOARD_GOAL[0],
@@ -359,6 +375,8 @@ def main() -> int:
             marks = {k: t for k, t in marks.items() if k < last_step}
             marks[last_step] = round(last_step * float(u.step_dt), 6)
         steps = max(marks)
+        if steps < 1:
+            parser.error("--times must include at least one policy step")
         report = {"checkpoint": args_cli.checkpoint, "bank": args_cli.bank, "num_envs": n, "times": {}}
         arm_term = u.action_manager.get_term("arm_action")
         report["physics"] = {
@@ -378,6 +396,11 @@ def main() -> int:
         object_pose = u.command_manager.get_term("object_pose")
         success = object_pose._succeeded
         ever_success = torch.zeros(n, dtype=torch.bool, device=dev)
+        clamped = torch.zeros_like(alive)
+        full_pad = torch.zeros_like(alive)
+        extracted = torch.zeros_like(alive)
+        reached = torch.zeros_like(alive)
+        closest = torch.full((n,), float("inf"), device=dev)
         # how each world's first episode ended before the last mark, and whether it had already latched a success
         tm = u.termination_manager
         causes = [name for name in tm.active_terms if name != "time_out"]
@@ -402,7 +425,7 @@ def main() -> int:
                 if teacher_adapter is not None and step == handover + 1:
                     # what drove the episode up to the policy's first step is the teacher's own past
                     teacher_adapter.resync()
-                act = policy(obs)
+                act = policy(obs, stochastic_output=True) if args_cli.stochastic else policy(obs)
                 if step <= handover:
                     act = torch.zeros_like(act)
                     act[:, h0:h1] = 2.0
@@ -453,10 +476,18 @@ def main() -> int:
             zero_n = torch.zeros_like(moved_lin)
             # the step that ends a world's episode is left out: after it the rack's state is the next episode's
             live = alive & ~dones.bool()
+            held = std.object_held(u, "pad_object_contact", 0.01, "clamp").bool() & live
+            clear = held & std.object_lifted(u, BOARD_EXTRACTED_RISE).bool()
+            distance, tilt = object_pose._compute_error()
+            inside = held & object_pose._compute_success(distance, tilt)
+            _, _, firm = board_pad_grip(u, BOARD_SIZE, held, "pad_object_contact", object_pose.cfg.hold_force_range[1])
+            full_pad |= firm
+            clamped |= held
+            extracted |= clear
+            reached |= inside
+            closest = torch.where(held, torch.minimum(closest, distance), closest)
             if step > steps - 30:
-                # The command's hold counter resets as soon as the pinch point leaves the goal.
-                held = std.object_held(u, "pad_object_contact", 0.01, "clamp") > 0.5
-                success_at_end &= live & held & (object_pose._success_hold > 0)
+                success_at_end &= (inside & firm) if slow else inside
             path_lin += torch.where(live, moved_lin, zero_n)
             path_ang += torch.where(live, moved_ang, zero_n)
             step_bill = torch.where(live, rm._step_reward[:, push_idx] * u.step_dt / push_weight, zero_n)
@@ -474,9 +505,9 @@ def main() -> int:
                     name: rm._episode_sums[name][live].mean().item() for name in rm.active_terms if live.any()
                 }
             prev_p, prev_q = now_p, now_q
-            newly = success & alive & ~ever_success
+            newly = success & live & ~ever_success
             success_step[newly] = step
-            ever_success |= success & alive
+            ever_success |= success & live
             for name in causes:
                 ended_by[name] |= tm.get_term(name) & alive
             alive &= ~dones.bool()
@@ -494,6 +525,23 @@ def main() -> int:
                     report["times"].setdefault(str(marks[step]), []).append(row)
                     print(f"[board-extract] t={marks[step]:.1f}s {json.dumps(row)}", flush=True)
         report["policy_steps"] = step_count
+        if slow and steps - handover >= 30:
+            stable = rm.get_term_cfg("grasp").func._stable
+            if not torch.equal(success_at_end, alive & stable):
+                raise RuntimeError("Board training and independent final-hold evaluation disagree")
+        report["stochastic"] = args_cli.stochastic
+        report["practice"] = args_cli.held_level is not None
+        report["ever_clamped"] = int(clamped.sum())
+        report["ever_full_pad_grasp"] = int(full_pad.sum())
+        report["full_pad_at_end"] = int(firm.sum())
+        report["ever_extracted"] = int(extracted.sum())
+        report["ever_clamped_at_goal"] = int(reached.sum())
+        report["closest_clamped_median_m"] = float(closest[clamped].median()) if clamped.any() else None
+        print(
+            f"[board-extract] clamped {int(clamped.sum())}, full pad {int(full_pad.sum())},"
+            f" extracted {int(extracted.sum())}, reached {int(reached.sum())}, held to end {int(success_at_end.sum())}",
+            flush=True,
+        )
         report["success_at_end"] = int(success_at_end.sum())
         report["motion"] = audit.report() if audit is not None else {}
         print(f"[board-extract] success at end: {report['success_at_end']}/{n}, motion: {report['motion']}", flush=True)
@@ -501,10 +549,11 @@ def main() -> int:
             int(g): [int((ever_success & (group == g)).sum()), int((group == g).sum())]
             for g in sorted(set(group.tolist()))
         }
-        print(f"[board-extract] success latched per start level [n, of]: {report['success_latched']}", flush=True)
+        print(f"[board-extract] earlier pose hold per start level [n, of]: {report['success_latched']}", flush=True)
+        delivered = success_at_end if slow else ever_success
         if delay0 is not None:
             report["success_by_command_delay_substeps"] = {
-                int(d): [int((ever_success & (delay0 == d)).sum()), int((delay0 == d).sum())]
+                int(d): [int((delivered & (delay0 == d)).sum()), int((delay0 == d).sum())]
                 for d in sorted(set(delay0.tolist()))
             }
             print(
@@ -520,7 +569,7 @@ def main() -> int:
                 report["placement"]["success_by_offset"][
                     f"{lo * place['shift_m']:.3f}-{hi * place['shift_m']:.3f} m"
                 ] = [
-                    int((ever_success & sel).sum()),
+                    int((delivered & sel).sum()),
                     int(sel.sum()),
                 ]
         print(f"[board-extract] rack placement: {json.dumps(report['placement'])}", flush=True)

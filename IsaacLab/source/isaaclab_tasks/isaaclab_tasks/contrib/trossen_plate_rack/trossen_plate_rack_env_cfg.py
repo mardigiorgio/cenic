@@ -58,6 +58,7 @@ from isaaclab_tasks.contrib.trossen_mug_lift.trossen_plant_cfg import (
     rig_student_teacher_adapter,
     scale_placement,
 )
+from isaaclab_tasks.contrib.trossen_mug_slide.mdp import joint_speed_over_l2
 from isaaclab_tasks.contrib.trossen_mug_slide.trossen_sim2real_cfg import (
     S2R_DEV_VIDEO,
     _apply_actuation_dr,
@@ -548,7 +549,22 @@ class TrossenBoardPickEnvCfg(TrossenPlatePickEnvCfg):
         self.rewards = BoardRewardsCfg()
         slow = os.environ.get("S2R_RIG_PROFILE") == "slow"
         if slow:
-            self.rewards.grasp.func = std.held_at_goal
+            self.commands.object_pose.class_type = mdp.RigDeliveryCommand
+            self.rewards.grasp.func = mdp.board_grasp
+            self.rewards.grasp.params.update(extract_height=BOARD_EXTRACTED_RISE, board_size=BOARD_SIZE)
+            self.rewards.grasp.weight = 8.0
+            # A board parked over the rack used to collect the pull and level rewards for
+            # the whole episode. Pay for new ground up to the goal, then for holding there.
+            self.rewards.goal_coarse.params.update(std=0.40, linear=True)
+            for name in ("extract", "level", "goal_coarse", "goal_fine"):
+                getattr(self.rewards, name).params["gate"] = "grasp_quality"
+            std.pay_improvements(self.rewards.reach, 2.0)
+            std.pay_improvements(self.rewards.reach_coarse, 2.0)
+            std.pay_improvements(self.rewards.extract, 12.0)
+            std.pay_improvements(self.rewards.level, 2.0)
+            std.pay_improvements(self.rewards.goal_coarse, 80.0)
+            std.pay_improvements(self.rewards.goal_fine, 20.0)
+            self.rewards.delivery = RewTerm(func=mdp.board_hold, weight=24.0)
         success = "reward:grasp._stable" if slow else "command:object_pose"
         self.terminations.rack_toppled = DoneTerm(
             func=std.free_body_moved,
@@ -608,6 +624,9 @@ class TrossenBoardPickEnvCfg(TrossenPlatePickEnvCfg):
         # iteration. Defined last, so the event runs after every other reset event.
         with open(BOARD_HELD_STARTS_PATH) as f:
             held = json.load(f)
+        if slow:
+            # Recorded levels 0 and 1 already put the pinch point inside the 5 cm goal.
+            held = [state for state in held if state["level"] >= 2]
         self.events.reset_held_start = EventTerm(
             func=std.reset_held_start,
             mode="reset",
@@ -648,6 +667,11 @@ class TrossenBoardPickEnvCfg(TrossenPlatePickEnvCfg):
         _apply_actuation_dr(self)
         if getattr(self.actions.arm_action, "cmd_brake", False):
             self.rewards.early_termination.params["term_keys"].append("command_fault")
+            self.rewards.arm_overspeed = RewTerm(
+                func=joint_speed_over_l2,
+                weight=-10.0,
+                params={"limit": self.actions.arm_action.cmd_vel_cap, "asset_cfg": _ARM_JOINTS},
+            )
         for name in _DYNAMICS_DR_EVENTS:
             setattr(self.events, name, None)
         for term in (self.actions.arm_action, self.actions.gripper_action):

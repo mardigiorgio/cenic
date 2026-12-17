@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from isaaclab.managers import ManagerTermBase, SceneEntityCfg
+from isaaclab.utils import string_to_callable
 from isaaclab.utils.math import combine_frame_transforms, quat_apply, quat_apply_inverse, quat_inv, quat_mul
 
 from .mdp import SUCCESS_HOLD_STEPS, _finite, _grasp_gate
@@ -43,8 +44,37 @@ def object_lifted(
 
 
 def object_held(env: ManagerBasedRLEnv, sensor_name: str, threshold: float = 0.01, gate: str = "clamp") -> torch.Tensor:
-    """1 while the gripper holds the object in an opposed grasp (the family's grasp test)."""
+    """An opposed grasp scores one. The board's optional quality gate grades that grasp by pad depth."""
+    if gate == "grasp_quality":
+        # The board's grasp term runs before the pull and carry terms.
+        return env.reward_manager.get_term_cfg("grasp").func.quality
     return _grasp_gate(env, sensor_name, threshold, gate).float()
+
+
+class best_progress(ManagerTermBase):
+    """Pay for improvements in a bounded, memoryless measure, in units per episode."""
+
+    def __init__(self, cfg, env):
+        super().__init__(cfg, env)
+        self._measure = string_to_callable(cfg.params["source"])
+        self._best = torch.full((env.num_envs,), -torch.inf, device=env.device)
+
+    def reset(self, env_ids=None):
+        self._best[slice(None) if env_ids is None else env_ids] = -torch.inf
+
+    def __call__(self, env, source: str, parameters: dict):
+        value = _finite(self._measure(env, **parameters))
+        gain = (value - self._best).clamp_min(0.0)
+        pay = torch.isfinite(self._best) & ~env.reset_terminated
+        self._best[:] = torch.maximum(self._best, value)
+        return torch.where(pay, gain, 0.0) / env.step_dt
+
+
+def pay_improvements(term, weight: float):
+    """Wrap a function term with scalar or tuple parameters. Keep its name in the training logs."""
+    term.params = {"source": f"{term.func.__module__}:{term.func.__name__}", "parameters": term.params}
+    term.func = best_progress
+    term.weight = weight
 
 
 class held_at_goal(ManagerTermBase):
@@ -64,10 +94,12 @@ class held_at_goal(ManagerTermBase):
         held = object_held(env, sensor_name, threshold, gate)
         command = env.command_manager.get_term("object_pose")
         inside = command._compute_success(*command._compute_error())
-        valid = inside & held.bool() & ~env.reset_terminated
+        self._track(inside & held.bool() & ~env.reset_terminated)
+        return held
+
+    def _track(self, valid):
         self._count[:] = torch.where(valid, self._count + 1, 0)
         self._stable[:] = self._count >= SUCCESS_HOLD_STEPS
-        return held
 
 
 def object_lifted_held(
@@ -146,9 +178,12 @@ def object_goal_distance(
     object_point_b: tuple[float, float, float] | None = None,
     object_cfg: SceneEntityCfg = SceneEntityCfg("object"),
     robot_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    linear: bool = False,
 ) -> torch.Tensor:
-    """Goal tracking, 1 - tanh(d / std) of the object's root (or of its body-frame point ``object_point_b``) to the
-    commanded position, paid only while the object is lifted and, with a sensor, held in an opposed grasp."""
+    """Goal tracking of the root or of ``object_point_b`` while lifted and, with a sensor, held.
+
+    Use a tanh kernel by default. The linear option gives equal credit per metre up to ``std``.
+    """
     obj = env.scene[object_cfg.name]
     robot = env.scene[robot_cfg.name]
     command = env.command_manager.get_command(command_name)
@@ -163,6 +198,8 @@ def object_goal_distance(
     paid = object_lifted(env, minimal_height, object_cfg)
     if sensor_name is not None:
         paid = paid * object_held(env, sensor_name, threshold, gate)
+    if linear:
+        return _finite(paid * (1.0 - distance / std).clamp_min(0.0))
     return _finite(paid * (1.0 - torch.tanh(distance / std)))
 
 

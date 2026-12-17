@@ -79,6 +79,7 @@ return moves and two training iterations per task. They do not command a robot.
 ```bash
 python scripts/deploy/test_rig_command_profile.py
 python scripts/deploy/test_rig_runtime.py
+python scripts/probes/test_rig_delivery.py
 scripts/experiments/trossen_rig_smoke.sh
 ```
 
@@ -106,7 +107,7 @@ lead, runtime disagreement and sampled simulated joint velocities separately.
 | Slide | 12 s | 0 s | Mug upright, quiet and within 5 cm of goal, arm quiet at home |
 | Lift | 10 s | 0 s | Mug clamped and within 5 cm of goal |
 | Mug tree | 20 s | 5 s | Mug hanging at rest, hand released and arm at home |
-| Cutting board | 18 s | 5 s | Board clamped at its goal |
+| Cutting board | 18 s | 0 s for `policy_home`, 5 s for `home` | Both pads gripping the board fully, pinch point within 5 cm |
 
 The exporter compares raw actions, arm goals, gripper latch and the final arm
 commands against the simulator. It then runs the exported code in a separate
@@ -163,7 +164,7 @@ independent verification on the rig. These software checks are not a safety syst
 - The lift student trains from home, avoiding grasp-bank offsets it cannot observe.
 - Board and tree each use 30% practice starts by default, drawn from existing simulated
   poses. The tree also interpolates poses along the last part of the approach.
-- The board curriculum advances on a sustained clamped hold at the goal.
+- The board curriculum advances on a sustained full-pad hold at the goal.
 - The tree curriculum uses a 0.55 to 1.0 kg starting bracket and progresses to the
   configured target bracket. Insertion guidance projects the branch radius through
   the handle opening. The previous 10 mm lateral plateau could give full alignment
@@ -172,6 +173,50 @@ independent verification on the rig. These software checks are not a safety syst
   `task_done` also requires the arm to remain home.
 - These settings are training hypotheses. The historical results in sections 4 and 5
   predate this profile.
+
+### Reading board and slide results
+
+PPO supplies every action in these training runs. The board's saved practice
+states initialize a single simulation frame. Levels 0 and 1 already put the
+pinch point inside the 5 cm goal, so slow training excludes them. Set
+`S2R_BOARD_HELD_FRACTION=0` to disable all saved board starts.
+
+`Metrics/success_rate` uses the latest finished episode per world, excluding
+saved starts. `Metrics/completed_worlds` gives the denominator. A zero rate with
+zero completed worlds means there are no results for that group yet. Both tasks
+require the final 30 control steps to pass together. An early failure clears
+success. The probes report the corresponding count as `success_at_end`.
+
+| Metric under `Metrics/` | What it counts |
+|---|---|
+| `home_success_rate`, `bank_success_rate`, `practice_success_rate` | Board results from home, the approach curriculum, and saved states, respectively |
+| `board_clamped`, `board_extracted`, `board_reached_goal` | A clamp, a clamped lift clear of the slot, or a clamped visit to the goal at any time |
+| `board_full_pad_grasp`, `board_full_pad_at_end` | Both pad footprints engaged at some point or on the last step |
+| `slide_ever_placed`, `slide_placed` | A second of settled placement at some point or at the end, independent of arm position |
+
+The board reward pays for improving pad coverage before closure. Extraction and
+carry progress scale with depth. Only a continuous full-pad hold at the goal
+earns ongoing reward. Each pad's projected footprint must clear all board edges
+by at least 5 mm. The allowed variation across each face is under 2 mm and the
+centre must be within 1 mm of the corresponding board face. The grasp needs
+opposing contact and 5 to 400 N per pad in simulation. These are training
+thresholds. The mesh and net contact forces cannot show how pressure is
+distributed. `success_rate_physical` now has the same requirements as success.
+
+The slide reward pays for new progress toward the goal and a one-time settled
+placement. Losing placement reopens the push phase. The mug must stay upright,
+on the table, within 5 cm and slower than 0.05 m/s while the arm stays quiet at
+home for the last second. Both tasks penalize simulated arm joint speeds above
+the configured command cap. This penalty does not enforce a measured speed limit.
+
+Run the following with `CKPT` set to a board checkpoint. The slow PPO evaluation
+defaults to these two starts. `policy_home` uses the policy from the first step.
+Explicit `STARTS=home` still includes the separate five-second rig approach.
+Use `PROBE_ARGS=--stochastic` only to diagnose dependence on exploration noise.
+
+```bash
+TASK=board STARTS="pregrasp policy_home" CKPT="$CKPT" scripts/experiments/trossen_rig_standard_eval.sh
+```
 
 ### Reading mug-tree results
 

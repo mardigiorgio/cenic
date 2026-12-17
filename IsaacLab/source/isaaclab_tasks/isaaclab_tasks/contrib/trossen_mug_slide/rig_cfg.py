@@ -7,9 +7,11 @@
 
 import os
 
+from isaaclab.managers import RewardTermCfg as RewTerm
 from isaaclab.utils.configclass import configclass
 
-from ..trossen_mug_lift.mdp import SUCCESS_HOLD_STEPS
+from ..trossen_mug_lift import standard_rewards as std
+from ..trossen_mug_lift.mdp import SUCCESS_HOLD_STEPS, RigDeliveryCommand
 from ..trossen_mug_lift.trossen_mug_lift_env_cfg import OBJECT_SPLIT_BASE_USD_PATH
 from ..trossen_mug_lift.trossen_plant_cfg import (
     LIFT_PLANT_GOAL_TIME_PERIODS,
@@ -21,6 +23,7 @@ from ..trossen_mug_lift.trossen_plant_cfg import (
     apply_standard_step,
     scale_placement,
 )
+from .mdp import joint_speed_over_l2
 from .trossen_sim2real_cfg import (
     S2R_PLANT,
     TrossenMugSlideTeacherEnvCfg,
@@ -41,6 +44,11 @@ class TrossenSlideStdEnvCfg(TrossenMugSlideTeacherEnvCfg):
         self.episode_length_s = 12.0
         if self.actions.arm_action.cmd_brake:
             self.rewards.early_termination.params["term_keys"].append("command_fault")
+            self.rewards.arm_overspeed = RewTerm(
+                func=joint_speed_over_l2,
+                weight=-10.0,
+                params={"limit": self.actions.arm_action.cmd_vel_cap, **self.rewards.joint_vel.params},
+            )
         self.commands.object_pose.resampling_time_range = (self.episode_length_s, self.episode_length_s)
         self.scene.object.spawn.usd_path = os.environ.get("S2R_MUG_USD", OBJECT_SPLIT_BASE_USD_PATH)
         # The camera task scatters the mug by 5 cm. Use the taped placement tolerance here.
@@ -57,13 +65,16 @@ class TrossenSlideStdEnvCfg(TrossenMugSlideTeacherEnvCfg):
         self.actions.gripper_action.binary = False
         self.actions.gripper_action.scale = 0.0
 
-        # Reward a controlled push. Require a second of upright, quiet placement before
-        # the return phase. Its 8 + 4 reward must exceed the income for staying nearby.
-        self.rewards.object_goal_tracking.params["max_speed"] = 0.25
-        self.rewards.object_goal_tracking_fine_grained.weight = 4.0
+        # Reward a controlled push once per metre. A stationary mug or arm short of
+        # the goal earns nothing more. Only the completed task pays per second.
+        self.commands.object_pose.class_type = RigDeliveryCommand
+        self.rewards.upright_on_table.params["penalize_loss"] = True
+        std.pay_improvements(self.rewards.reaching_object, 5.0)
+        self.rewards.object_goal_tracking.params.update(max_speed=0.25, per_metre=True)
+        self.rewards.object_goal_tracking.weight = 120.0
         self.rewards.object_goal_tracking_fine_grained.params.update(max_speed=0.10, min_up_cos=0.87)
-        self.rewards.arm_settled.weight = 1.0
-        self.rewards.arm_settled.params.update(vel_std=0.3, max_speed=0.05, min_up_cos=0.87)
+        std.pay_improvements(self.rewards.object_goal_tracking_fine_grained, 10.0)
+        self.rewards.arm_settled.weight = 0.0
         self.rewards.delivery.params.update(
             hold_steps=SUCCESS_HOLD_STEPS, min_up_cos=0.87, max_speed=0.05, home_std=2.0, require_settled=True
         )

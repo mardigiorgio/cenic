@@ -1,6 +1,6 @@
 #!/bin/bash
 # The numbers a rig-standard checkpoint is judged by: the policy's mean action (no exploration noise), no viewer,
-# 256 worlds. The board: from the pre-grasp and from home with the move that hands over to the policy on the rig. The
+# 256 worlds. The slow board PPO policy starts at pre-grasp or home with no handover by default. The
 # tree, on the real tree's mass bracket: from its handover pose (the fingertips above the mug's rim, not following the
 # mug's placement) and from home with the move that ends there.
 #
@@ -9,7 +9,8 @@
 #
 # Options (env vars): TASK=slide|lift|board|tree|tree-outcome  CKPT=<checkpoint>  SOLVER=icf  NUM_ENVS=256
 #   OUT_DIR=../runlogs/rig_standard/eval   results as <run>_<checkpoint>_{pregrasp,home}.json beside their logs
-#   STARTS="pregrasp home"                 which evaluations to run; the tree's are start (the task's own), handover, home
+#   STARTS="pregrasp policy_home"          board PPO from either reset pose. Explicit home includes the rig approach.
+#                                          The tree's are start (the task's own), handover, home.
 #   STUDENT=1                              the checkpoint is a rig student (trossen_rig_student.sh), in its distillation task;
 #                                          with POLICY=teacher a teacher's checkpoint acts from the teacher tower there
 #   BUNDLE=<dir>                           with STUDENT=1 STARTS=home: the exported bundle's rig runtime acts, fed joint
@@ -49,7 +50,12 @@ if [ "${STUDENT:-0}" = "1" ]; then EXTRA+=(--policy "${POLICY:-own}"); fi
 case "$TASK" in
   slide|lift) STARTS=${STARTS:-home}; EXTRA+=(--seed "${SEED:-42}") ;;
   tree) STARTS=${STARTS:-handover home} ;;
-  board) STARTS=${STARTS:-pregrasp home} ;;
+  board)
+    if [ "$S2R_RIG_PROFILE" = slow ] && [ "${STUDENT:-0}" = 0 ]; then
+      STARTS=${STARTS:-pregrasp policy_home}
+    else
+      STARTS=${STARTS:-pregrasp home}
+    fi ;;
 esac
 # BUNDLE=<exported bundle dir>: the rig runtime of that bundle acts, fed the joint positions only (STARTS=home)
 if [ -n "${BUNDLE:-}" ]; then
@@ -81,6 +87,7 @@ for START in $STARTS; do
     tree-handover) PROBE=probe_hang_policy.py; ARGS=(--tree_mass end --approach_alpha 0.0) ;;
     tree-home) PROBE=probe_hang_policy.py; ARGS=(--tree_mass end --handover_s 5.0 --approach_q $TREE_HOVER $TREE_HANDOVER $TREE_HANDOVER --approach_s 3.0 1.5 0.5 1.0 --fresh_handover) ;;
     board-pregrasp) PROBE=probe_board_policy_extract.py; ARGS=(--bank 1.0) ;;
+    board-policy_home) PROBE=probe_board_policy_extract.py; ARGS=(--bank 0.0) ;;
     board-home)
       PROBE=probe_board_policy_extract.py; ARGS=(--bank 0.0 --handover_s 5.0)
       if [ "$S2R_RIG_PROFILE" = legacy ]; then ARGS+=(--times 5.0 8.0 10.0 13.5); fi ;;
@@ -97,6 +104,8 @@ task, path = sys.argv[1], sys.argv[2]
 r = json.load(open(path))
 row = r
 if task in ("slide", "lift"):
+    if task == "slide":
+        print(f"   settled on target {r['ever_placed']} at some point, {r['placed_at_end']} at the end")
     print(f"   ended early {r['ended_early']} of {r['worlds']}")
 elif task == "tree":
     if "pre-grasp" not in r["levels"]:
@@ -121,8 +130,10 @@ else:
     n = sum(v[0] for v in r["success_latched"].values())
     of = sum(v[1] for v in r["success_latched"].values())
     early = {k: v["worlds"] for k, v in r["ended_early"].items() if v["worlds"]}
-    print(f"   success {n} of {of}; ended early: {early}")
-    print(f"   seconds to success (p10, median, p90): {r.get('seconds_to_success_p10_median_p90')}")
+    print(f"   clamped {r['ever_clamped']}, extracted {r['ever_extracted']}, reached while clamped {r['ever_clamped_at_goal']} of {of}")
+    print(f"   full pad grasp {r['ever_full_pad_grasp']} at some point, {r['full_pad_at_end']} at the end")
+    print(f"   pose alone within goal for a second {n} of {of}, early endings {early}")
+    print(f"   median closest distance while clamped [m] {r['closest_clamped_median_m']}")
 if "success_at_end" in row:
     print(f"   success over final second {row['success_at_end']} of {row.get('worlds', r.get('num_envs', ''))}")
 if "motion" in r:

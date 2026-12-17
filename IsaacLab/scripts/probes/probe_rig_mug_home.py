@@ -93,6 +93,8 @@ def evaluate(env, agent_cfg, braked):
     robot, mug = u.scene["robot"], u.scene["object"]
     arm_ids = u.action_manager.get_term("arm_action")._joint_ids
     command = u.command_manager.get_term("object_pose")
+    slide = args_cli.task.startswith("IsaacContrib-Slide-")
+    delivery = u.reward_manager.get_term_cfg("delivery").func if slide else None
 
     def at_goal():
         distance, tilt = command._compute_error()
@@ -122,6 +124,7 @@ def evaluate(env, agent_cfg, braked):
 
     alive = torch.ones(n, device=u.device, dtype=torch.bool)
     success = alive.clone()
+    ever_placed = torch.zeros_like(alive)
     obs = env_w.get_observations()
     audit = MotionAudit(u)
     with torch.inference_mode():
@@ -146,6 +149,8 @@ def evaluate(env, agent_cfg, braked):
             obs, _, dones, _ = env_w.step(action)
             audit.observe(alive, targets)
             alive = alive & ~dones.bool()
+            if slide:
+                ever_placed |= alive & delivery._ever_placed
             if step >= horizon - mdp.SUCCESS_HOLD_STEPS:
                 success &= alive & at_goal()
 
@@ -162,6 +167,11 @@ def evaluate(env, agent_cfg, braked):
         "success_at_end": int(success.sum()),
         "motion": audit.report(),
     }
+    if slide:
+        if not torch.equal(success, alive & delivery._stable):
+            raise RuntimeError("Slide training and independent final-hold evaluation disagree")
+        report["ever_placed"] = int(ever_placed.sum())
+        report["placed_at_end"] = int((alive & (delivery.stage == 1)).sum())
     if runtimes is not None:
         report["runtime_bundle"] = {
             "bundle": args_cli.runtime_bundle,

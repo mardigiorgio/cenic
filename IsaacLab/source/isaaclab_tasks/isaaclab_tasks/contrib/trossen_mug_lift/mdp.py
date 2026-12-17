@@ -1083,3 +1083,56 @@ class ObjectPoseSuccessCommand(UniformPoseCommand):  # noqa: F405
 
 
 ObjectPoseSuccessCommandCfg.class_type = ObjectPoseSuccessCommand
+
+
+class RigDeliveryCommand(ObjectPoseSuccessCommand):
+    """Report finished deliveries for the slow board and slide tasks.
+
+    The pose latch remains available to diagnose earlier visits to the goal. The task's reward
+    term samples its actual completion test before auto-reset, including the terminal step.
+    Keep one finished episode per world so small batches of early failures and synchronized
+    timeouts do not each get an equal vote. Saved starts have their own denominator.
+    """
+
+    def __init__(self, cfg, env):
+        super().__init__(cfg, env)
+        self._sample = None
+        self._finished = None
+        self._names = ()
+
+    def record_delivery(self, success_rate, **stages):
+        # Reset events choose the NEXT start before either rewards or commands reset.
+        practice = getattr(self._env, "_held_started", None)
+        bank = getattr(self._env, "_bank_started", None)
+        if practice is None:
+            practice = torch.zeros_like(success_rate)
+        if bank is None:
+            bank = torch.zeros_like(success_rate)
+        self._sample = torch.stack((self._env.reset_buf.bool(), practice, bank, success_rate, *stages.values()), dim=1)
+        if self._finished is None:
+            self._finished = torch.zeros_like(self._sample)
+            self._names = ("success_rate", *stages)
+
+    def reset(self, env_ids=None):
+        out = super().reset(env_ids)
+        if self._sample is None:
+            return out
+        ids = slice(None) if env_ids is None else env_ids
+        self._finished[ids] = self._sample[ids]
+        seen, practice, bank = self._finished[:, :3].unbind(dim=1)
+        groups = [seen & ~practice]
+        prefixes = [""]
+        if hasattr(self._env, "_bank_started"):
+            groups.extend((groups[0] & ~bank, groups[0] & bank))
+            prefixes.extend(("home_", "bank_"))
+        if hasattr(self._env, "_held_started"):
+            groups.append(seen & practice)
+            prefixes.append("practice_")
+        masks = torch.stack(groups).float()
+        counts = masks.sum(dim=1, keepdim=True)
+        rates = (masks @ self._finished[:, 3:].float()) / counts.clamp_min(1)
+        log = self._env.extras.setdefault("log", {})
+        for prefix, values in zip(prefixes, torch.cat((counts, rates), dim=1).tolist(), strict=True):
+            for name, value in zip(("completed_worlds", *self._names), values, strict=True):
+                log[f"Metrics/{prefix}{name}"] = value
+        return out

@@ -323,7 +323,8 @@ class object_goal_progress_on_table(ManagerTermBase):
     2026-09-12) once the mug has rested ``reseed_after_steps`` steps: a push that
     stalled short or wide is over, and the next push from where the mug lies is a
     new attempt paid like the first. A parked mug still earns nothing: re-seeding
-    sets the bar AT the mug, and only gaining ground from there pays.
+    sets the bar AT the mug, and only gaining ground from there pays. With ``per_metre`` the
+    fixed-goal rig keeps the best distance across pauses and pays the actual gain in metres.
     """
 
     def __init__(self, cfg, env: ManagerBasedRLEnv):
@@ -349,6 +350,7 @@ class object_goal_progress_on_table(ManagerTermBase):
         ee_max: float = float("inf"),
         reseed_after_steps: int = 15,
         rest_speed: float = 0.02,
+        per_metre: bool = False,
         robot_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
         object_cfg: SceneEntityCfg = SceneEntityCfg("object"),
     ) -> torch.Tensor:
@@ -378,6 +380,13 @@ class object_goal_progress_on_table(ManagerTermBase):
             self._prev_cmd.copy_(cmd)
         unseeded = torch.isinf(self.best)
         self.best[unseeded] = error[unseeded]
+        if per_metre:
+            # A fixed rig goal has one best distance for the whole episode. Resting or
+            # backing away does not reopen a stretch of the push for more reward.
+            improved = gate & (error < self.best) & ~env.reset_terminated
+            gain = torch.where(improved, self.best - error, 0.0)
+            self.best[:] = torch.where(improved, error, self.best)
+            return _finite(gain / env.step_dt)
         at_rest = torch.linalg.vector_norm(obj.data.root_lin_vel_w.torch[:, :2], dim=1) < rest_speed
         self._rest = torch.where(at_rest, self._rest + 1, torch.zeros_like(self._rest))
         stalled = self._rest >= reseed_after_steps
@@ -430,14 +439,15 @@ def object_upright_on_table(
     min_up_cos: float = 0.87,
     z_max: float = 0.06,
     object_cfg: SceneEntityCfg = SceneEntityCfg("object"),
+    penalize_loss: bool = False,
 ) -> torch.Tensor:
-    """1.0 while the mug stands upright on the table (Marco, 2026-09-08: pay for it, not
-    only gate on it): tipping or lifting the mug forfeits this every step."""
+    """Reward an upright mug on the table. With penalize_loss, charge only for tipping or lifting it."""
     obj = env.scene[object_cfg.name]
     quat = obj.data.root_quat_w.torch
     up_z = 1.0 - 2.0 * (quat[:, 0] * quat[:, 0] + quat[:, 1] * quat[:, 1])
     z_local = obj.data.root_pos_w.torch[:, 2] - env.scene.env_origins[:, 2]
-    return ((up_z > min_up_cos) & (z_local < z_max)).float()
+    upright = ((up_z > min_up_cos) & (z_local < z_max)).float()
+    return upright - 1.0 if penalize_loss else upright
 
 
 class delivery_fsm(ManagerTermBase):
@@ -451,12 +461,20 @@ class delivery_fsm(ManagerTermBase):
     rig's home (Marco, 2026-09-11: paying for distance from the mug in any direction
     taught the arm to rear straight up), plus a bonus once it is there and still, minus
     a penalty every step the mug is disturbed off the goal.
+
+    With require_settled, losing the placement reopens the push stage. The first stable
+    placement and each improvement on the way home pay once. Only a sustained, simultaneous
+    placement and quiet arm at home count for success and continuing reward.
     """
 
     def __init__(self, cfg, env: ManagerBasedRLEnv):
         super().__init__(cfg, env)
         self.stage = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)
         self.hold = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)
+        self._home_hold = torch.zeros_like(self.hold)
+        self._ever_placed = torch.zeros_like(self.hold, dtype=torch.bool)
+        self._stable = torch.zeros_like(self._ever_placed)
+        self._best_home = torch.zeros(env.num_envs, device=env.device)
         env._slide_fsm_stage = self.stage  # shared with the goal-income gate
 
     def reset(self, env_ids=None):
@@ -464,6 +482,10 @@ class delivery_fsm(ManagerTermBase):
             env_ids = slice(None)
         self.stage[env_ids] = 0
         self.hold[env_ids] = 0
+        self._home_hold[env_ids] = 0
+        self._ever_placed[env_ids] = False
+        self._stable[env_ids] = False
+        self._best_home[env_ids] = 0.0
 
     def __call__(
         self,
@@ -484,6 +506,8 @@ class delivery_fsm(ManagerTermBase):
         object_cfg: SceneEntityCfg = SceneEntityCfg("object"),
         arm_cfg: SceneEntityCfg = SceneEntityCfg("robot", joint_names="follower_left_joint_[0-5]"),
         require_settled: bool = False,
+        placement_bonus: float = 20.0,
+        retreat_bonus: float = 20.0,
     ) -> torch.Tensor:
         robot = env.scene[robot_cfg.name]
         obj = env.scene[object_cfg.name]
@@ -498,12 +522,6 @@ class delivery_fsm(ManagerTermBase):
         up_z = 1.0 - 2.0 * (quat[:, 0] * quat[:, 0] + quat[:, 1] * quat[:, 1])
         z_local = obj.data.root_pos_w.torch[:, 2] - env.scene.env_origins[:, 2]
         at_goal = (dist < goal_tol) & (up_z > min_up_cos) & (z_local < z_max) & _object_calm(env, max_speed, object_cfg)
-        # stage 0: count consecutive at-goal steps, latch stage 1 after hold_steps
-        # in place: env._slide_fsm_stage is this very tensor, and the goal-income gate and the
-        # progress term read it there (a reassignment would leave them a stale copy)
-        push = self.stage == 0
-        self.hold[:] = torch.where(push & at_goal, self.hold + 1, torch.zeros_like(self.hold))
-        self.stage[:] = torch.where(push & (self.hold >= hold_steps), torch.ones_like(self.stage), self.stage)
         # stage 1: pay the return to the home joint pose (the default pose the episode
         # started from, before its start jitter), and a bonus for being there and still
         q = robot.data.joint_pos.torch[:, arm_cfg.joint_ids]
@@ -511,13 +529,33 @@ class delivery_fsm(ManagerTermBase):
         dq = torch.linalg.vector_norm(q - q_home, dim=1)
         speed = torch.linalg.vector_norm(robot.data.joint_vel.torch[:, arm_cfg.joint_ids], dim=1)
         at_home = (dq < home_tol) & (speed < vel_std)
+        # Keep stage in place. The push rewards read it through env._slide_fsm_stage.
+        if require_settled:
+            valid = at_goal & ~env.reset_terminated
+            self.hold[:] = torch.where(valid, self.hold + 1, 0)
+            self._home_hold[:] = torch.where(valid & at_home, self._home_hold + 1, 0)
+            placed = self.hold >= hold_steps
+            self.stage[:] = placed.long()
+            self._stable[:] = self._home_hold >= hold_steps
+            first = placed & ~self._ever_placed
+            self._ever_placed |= placed
+            env.command_manager.get_term(command_name).record_delivery(
+                self._stable, slide_placed=placed, slide_ever_placed=self._ever_placed
+            )
+            home_score = torch.where(placed, 1.0 - torch.tanh(dq / home_std), 0.0)
+            gain = (_finite(home_score) - self._best_home).clamp_min(0.0)
+            self._best_home += gain
+            bonus = (placement_bonus * first + retreat_bonus * gain) / env.step_dt
+            income = (home_w + home_bonus_w) * self._stable
+            return bonus + income + disturb_w * (self._ever_placed & ~valid)
+
+        push = self.stage == 0
+        self.hold[:] = torch.where(push & at_goal, self.hold + 1, torch.zeros_like(self.hold))
+        self.stage[:] = torch.where(push & (self.hold >= hold_steps), torch.ones_like(self.stage), self.stage)
         disturbed = dist > 1.5 * goal_tol
         reward = (
             home_w * (1.0 - torch.tanh(dq / home_std)) + home_bonus_w * at_home.float() + disturb_w * disturbed.float()
         )
-        if require_settled:
-            # Returning the arm is useful only while the mug remains upright and stationary at its mark.
-            reward = torch.where(at_goal, reward, torch.full_like(reward, disturb_w))
         return _finite(torch.where(self.stage == 1, reward, torch.zeros_like(reward)))
 
 
@@ -1273,7 +1311,7 @@ def joint_speed_over_l2(
     swing costs more the faster it is, which a bounded hinge cannot express."""
     asset = env.scene[asset_cfg.name]
     qd = asset.data.joint_vel.torch[:, asset_cfg.joint_ids]
-    return torch.sum(torch.clamp(torch.abs(qd) - limit, min=0.0) ** 2, dim=1)
+    return _finite(torch.sum(torch.clamp(torch.abs(qd) - limit, min=0.0) ** 2, dim=1))
 
 
 def arm_command_speed_over_l2(env: ManagerBasedRLEnv, limit: float, term_name: str = "arm_action") -> torch.Tensor:
