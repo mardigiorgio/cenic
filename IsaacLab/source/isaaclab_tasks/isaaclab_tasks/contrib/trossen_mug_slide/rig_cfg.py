@@ -23,7 +23,7 @@ from ..trossen_mug_lift.trossen_plant_cfg import (
     apply_standard_step,
     scale_placement,
 )
-from .mdp import joint_speed_over_l2
+from .mdp import arm_peak_speed_over_l2
 from .trossen_sim2real_cfg import (
     S2R_PLANT,
     TrossenMugSlideTeacherEnvCfg,
@@ -44,11 +44,7 @@ class TrossenSlideStdEnvCfg(TrossenMugSlideTeacherEnvCfg):
         self.episode_length_s = 12.0
         if self.actions.arm_action.cmd_brake:
             self.rewards.early_termination.params["term_keys"].append("command_fault")
-            self.rewards.arm_overspeed = RewTerm(
-                func=joint_speed_over_l2,
-                weight=-10.0,
-                params={"limit": self.actions.arm_action.cmd_vel_cap, **self.rewards.joint_vel.params},
-            )
+            self.rewards.arm_overspeed = RewTerm(func=arm_peak_speed_over_l2, weight=-10.0)
         self.commands.object_pose.resampling_time_range = (self.episode_length_s, self.episode_length_s)
         self.scene.object.spawn.usd_path = os.environ.get("S2R_MUG_USD", OBJECT_SPLIT_BASE_USD_PATH)
         # The camera task scatters the mug by 5 cm. Use the taped placement tolerance here.

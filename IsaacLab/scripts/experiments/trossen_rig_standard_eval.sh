@@ -18,6 +18,7 @@
 #   PLACEMENT_SCALE=<x>                    the bodies' placement errors (object, tree, rack) as this fraction of the
 #                                          task's own; 0 puts every body on its mark
 #   TAG_SUFFIX=<text>                      appended to the result file names
+#   PROBE_ARGS="--mug_xy_m 0.005"          slide and lift, ±5 mm mug shift on each axis instead of PLACEMENT_SCALE
 # The task knobs are the launcher's (trossen_rig_standard.sh); a checkpoint is evaluated under the limiter and the
 # gripper mode it was trained with.
 set -euo pipefail
@@ -106,6 +107,10 @@ row = r
 if task in ("slide", "lift"):
     if task == "slide":
         print(f"   settled on target {r['ever_placed']} at some point, {r['placed_at_end']} at the end")
+    elif "ever_both_inside" in r:
+        print(f"   both inside {r['ever_both_inside']}, one-wall grasps {r['ever_wall_grasp']}, outside grasps {r['ever_outside_grasp']}, lifted {r['ever_lifted']}")
+        print(f"   median closest distance to a grasp [m] {r['closest_grasp_median_m']}")
+        print(f"   median final tilt of successes [deg] {r['held_tilt_median_deg']}")
     print(f"   ended early {r['ended_early']} of {r['worlds']}")
 elif task == "tree":
     if "pre-grasp" not in r["levels"]:

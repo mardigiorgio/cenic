@@ -63,6 +63,19 @@ class TrossenMugLiftPPORunnerCfg(RslRlOnPolicyRunnerCfg):
     )
 
 
+@configclass
+class TrossenMugLiftPlantPPORunnerCfg(TrossenMugLiftPPORunnerCfg):
+    """Give the slow reach and lift a longer return horizon without changing the actor."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        from .. import rig_pick
+
+        if rig_pick.enabled():
+            self.algorithm.gamma = 0.99
+            self.algorithm.entropy_coef = 0.0
+
+
 from isaaclab_rl.rsl_rl import RslRlDistillationAlgorithmCfg, RslRlDistillationRunnerCfg  # noqa: E402
 
 

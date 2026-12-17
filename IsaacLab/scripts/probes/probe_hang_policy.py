@@ -523,7 +523,8 @@ def main() -> int:
                     json.dump({" / ".join(k): v for k, v in tally.items()}, f, indent=1)
             env.close()
             return 0
-        z0 = (obj.data.root_pos_w.torch - origins)[:, 2].clone()
+        # Use the same table reference as the reward. Practice episodes can start in mid-air.
+        z0 = obj.data.default_root_state.torch[:, 2].clone()
         group = torch.full((n,), -1, dtype=torch.long, device=dev)
         if levels is None and args_cli.train_cfg and hasattr(u, "_held_started"):
             group[u._held_started] = -2

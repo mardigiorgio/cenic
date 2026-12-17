@@ -11,7 +11,10 @@ increment is limited to **0.001111 rad per period**. These correspond to 0.5 rad
 and 1.0 rad/s². Each setpoint must be within the joint limits and at most 0.3 rad
 from the latest measured joint position. These are the project's slow-lift settings.
 They bound the six arm commands. The gripper, actual joint speeds, tool speed and
-contact forces need separate checks.
+contact forces need separate checks. All four default slow training tasks also
+penalize each joint's peak simulated speed above the command cap over the
+available physics steps of each control period. The penalty is a learning
+signal. Actual joints can still exceed the command speed.
 
 The old acceleration rule used the measured motion of a lagging arm. A step in the
 policy target could keep the command moving past the goal. The new command starts
@@ -105,7 +108,7 @@ lead, runtime disagreement and sampled simulated joint velocities separately.
 | Task | Policy time | Extra handover from home | Final condition |
 |---|---:|---:|---|
 | Slide | 12 s | 0 s | Mug upright, quiet and within 5 cm of goal, arm quiet at home |
-| Lift | 10 s | 0 s | Mug clamped and within 5 cm of goal |
+| Lift | 10 s | 0 s | Mug raised over 4 cm, held on the wall or across the outside and within 5 cm of goal |
 | Mug tree | 20 s | 5 s | Mug hanging at rest, hand released and arm at home |
 | Cutting board | 18 s | 0 s for `policy_home`, 5 s for `home` | Both pads gripping the board fully, pinch point within 5 cm |
 
@@ -173,6 +176,39 @@ independent verification on the rig. These software checks are not a safety syst
   `task_done` also requires the arm to remain home.
 - These settings are training hypotheses. The historical results in sections 4 and 5
   predate this profile.
+
+### Reading mug lift results
+
+`TASK=lift` trains the plant task with a continuous gripper. PPO supplies all
+arm and gripper actions. Half the resets start from home. The other half begin
+at an open pre-grasp lowered 4 cm, then spread along the approach toward home
+between iterations 100 and 700. The practice reset no longer changes the
+gripper's zero-action target to force closure. Set `S2R_LIFT_RIM_GRASP=0` to
+reproduce the previous slow lift recipe.
+
+The reward measures progress toward the wall or opposite exterior faces at
+the centres of the gripping pads. A grip requires opposing contact forces
+with both pads seated below the rim. Two pads inside the mouth incur a penalty.
+New lifting progress earns partial credit below 4 cm while the grip is valid.
+The delivery reward starts after 30 consecutive qualifying steps and stops if
+the grip or goal is lost. The position target has no tilt requirement.
+
+- `Metrics/success_rate` uses the final second of home episodes.
+  `Metrics/practice_success_rate` reports the other starts independently.
+- `lift_near_rim`, `lift_seated`, `lift_grasped` and `lift_raised` report stages
+  reached at least once. Compare `lift_wall_grasp` and `lift_outside_grasp`
+  with `lift_both_inside` to distinguish a real pickup from entering the cup.
+- In evaluation, check `success_at_end`, `ever_both_inside` and
+  `held_tilt_median_deg` together. The teacher sees simulated object pose and
+  contact. Test the deployable student independently from home.
+
+Use this placement test with a teacher checkpoint in `CKPT`. It shifts the mug
+independently by up to 5 mm along each horizontal axis.
+
+```bash
+TASK=lift STARTS=home CKPT="$CKPT" PROBE_ARGS="--mug_xy_m 0.005" TAG_SUFFIX=_5mm \
+  scripts/experiments/trossen_rig_standard_eval.sh
+```
 
 ### Reading board and slide results
 

@@ -8,7 +8,8 @@
 The lift's income is gated on a grasp test. This probe reads that test two ways at every step, the contact
 gate the campaign uses (every pad touches the mug) and the clamp gate (the mug is between the pads), together
 with where the pads sit in the mug's own frame: their distance from the mug axis and their height above its
-base. A pad closer to the axis than the rim radius and below the rim is inside the cup.
+base. A pad face centre within the inner radius and below the rim is inside the cup.
+Report the most frequent number of pads inside during the final window.
 
 Three sources of actions:
 
@@ -81,11 +82,9 @@ def main() -> int:
     import gymnasium as gym
     import torch
 
-    from isaaclab.utils.math import subtract_frame_transforms
+    from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper, filter_unsupported_rsl_rl_kwargs, load_rsl_rl_checkpoint
 
-    from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper, filter_unsupported_rsl_rl_kwargs
-
-    from isaaclab_tasks.contrib.trossen_mug_lift import mdp
+    from isaaclab_tasks.contrib.trossen_mug_lift import mdp, rig_pick
     from isaaclab_tasks.contrib.trossen_mug_lift.trossen_mug_lift_env_cfg import MUG_RIM_HEIGHT, MUG_RIM_RADIUS
     from isaaclab_tasks.utils.hydra import resolve_task_config
     from isaaclab_tasks.utils.physics_presets import apply_solver_choice
@@ -94,6 +93,7 @@ def main() -> int:
 
     with launch_simulation(env_cfg, args_cli):
         n = args_cli.num_envs
+        env_cfg.seed = args_cli.seed
         env_cfg.scene.num_envs = n
         apply_solver_choice(env_cfg, args_cli.solver)
         env_cfg.observations.policy.enable_corruption = False
@@ -101,6 +101,8 @@ def main() -> int:
         bank = env_cfg.events.reset_arm_grasp_bank
         if args_cli.bank_fraction is not None:
             bank.params["bank_fraction"] = args_cli.bank_fraction
+            if getattr(env_cfg.events, "reset_arm_clamp_bank", None) is not None:
+                env_cfg.events.reset_arm_clamp_bank.params["bank_fraction"] = 0.0
         elif args_cli.scripted_close or args_cli.random:
             bank.params["bank_fraction"] = 1.0
         if args_cli.gripper_scale is not None:
@@ -128,7 +130,7 @@ def main() -> int:
             runner = OnPolicyRunner(
                 env_w, filter_unsupported_rsl_rl_kwargs(agent_cfg.to_dict()), log_dir=None, device=dev
             )
-            runner.load(args_cli.checkpoint)
+            load_rsl_rl_checkpoint(runner, args_cli.checkpoint)
             policy = runner.get_inference_policy(device=dev)
         elif args_cli.scripted_close:
 
@@ -151,10 +153,8 @@ def main() -> int:
 
         robot = u.scene["robot"]
         obj = u.scene["object"]
-        pad_ids = [robot.find_bodies(name)[0][0] for name in mdp._PAD_BODIES]
         car_ids, _ = robot.find_joints("follower_left_.*_carriage_joint")
         horizon = int(u.max_episode_length)
-        z0 = None
         contact_steps = torch.zeros(n, device=dev)
         clamp_steps = torch.zeros(n, device=dev)
         clamp_run = torch.zeros(n, device=dev)
@@ -164,6 +164,8 @@ def main() -> int:
             for k in (
                 "contact",
                 "clamp",
+                "both_inside",
+                "one_inside",
                 "r_left",
                 "r_right",
                 "z_left",
@@ -176,11 +178,10 @@ def main() -> int:
             )
         }
         obs, _ = env_w.reset()
+        z0 = obj.data.root_pos_w.torch[:, 2].clone()
         with torch.inference_mode():
             for k in range(horizon - 1):
                 obs, _, _, _ = env_w.step(policy(obs))
-                if z0 is None:
-                    z0 = obj.data.root_pos_w.torch[:, 2].clone()
                 contact = mdp.opposed_grasp(u, "pad_object_contact", 0.01)
                 clamp = mdp.clamp_grasp(u, 0.01)
                 contact_steps += contact.float()
@@ -188,13 +189,11 @@ def main() -> int:
                 clamp_run = torch.where(clamp, clamp_run + 1, torch.zeros_like(clamp_run))
                 clamp_run_best = torch.maximum(clamp_run_best, clamp_run)
                 if k >= horizon - 1 - args_cli.window:
-                    pads_w = robot.data.body_pos_w.torch[:, pad_ids]
-                    in_mug = []
-                    for j in range(2):
-                        p, _ = subtract_frame_transforms(
-                            obj.data.root_pos_w.torch, obj.data.root_quat_w.torch, pads_w[:, j]
-                        )
-                        in_mug.append(p)
+                    pads = rig_pick.pad_positions(u)
+                    in_mug = pads.unbind(dim=1)
+                    inside = (pads[..., :2].norm(dim=2) < rig_pick.MOUTH_INNER_RADIUS) & (pads[..., 2] < MUG_RIM_HEIGHT)
+                    end["both_inside"].append(inside.all(dim=1).float())
+                    end["one_inside"].append((inside.sum(dim=1) == 1).float())
                     mid = 0.5 * (in_mug[0] + in_mug[1])
                     mags = mdp._pad_force_mags(u, "pad_object_contact")
                     end["contact"].append(contact.float())
@@ -209,8 +208,8 @@ def main() -> int:
                     end["f_right"].append(mags[:, 1] if mags.shape[1] > 1 else mags[:, 0])
                     end["rise"].append(obj.data.root_pos_w.torch[:, 2] - z0)
         e = {k: torch.stack(v, dim=0).mean(dim=0) for k, v in end.items()}  # per world, averaged over the window
-        inside_l = (e["r_left"] < MUG_RIM_RADIUS) & (e["z_left"] < MUG_RIM_HEIGHT + 0.03)
-        inside_r = (e["r_right"] < MUG_RIM_RADIUS) & (e["z_right"] < MUG_RIM_HEIGHT + 0.03)
+        one, both = e["one_inside"], e["both_inside"]
+        inside_count = torch.stack((1.0 - one - both, one, both), dim=1).argmax(dim=1)
 
         def med(x):
             return float(x.float().median())
@@ -223,9 +222,10 @@ def main() -> int:
             "worlds": n,
             "end_contact_gate_worlds": int((e["contact"] > 0.5).sum()),
             "end_clamp_gate_worlds": int((e["clamp"] > 0.5).sum()),
-            "end_both_pads_inside_cup_worlds": int((inside_l & inside_r).sum()),
-            "end_one_pad_inside_worlds": int((inside_l ^ inside_r).sum()),
-            "end_no_pad_inside_worlds": int((~inside_l & ~inside_r).sum()),
+            "end_both_pads_inside_cup_worlds": int((inside_count == 2).sum()),
+            "end_one_pad_inside_worlds": int((inside_count == 1).sum()),
+            "end_no_pad_inside_worlds": int((inside_count == 0).sum()),
+            "mouth_inner_radius_m": rig_pick.MOUTH_INNER_RADIUS,
             "end_pad_axis_distance_m_median": [round(med(e["r_left"]), 4), round(med(e["r_right"]), 4)],
             "end_pad_height_above_base_m_median": [round(med(e["z_left"]), 4), round(med(e["z_right"]), 4)],
             "end_jaw_midpoint_axis_distance_m_median": round(med(e["r_mid"]), 4),

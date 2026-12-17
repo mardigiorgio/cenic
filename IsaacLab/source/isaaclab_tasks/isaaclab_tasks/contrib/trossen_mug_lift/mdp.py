@@ -1086,7 +1086,7 @@ ObjectPoseSuccessCommandCfg.class_type = ObjectPoseSuccessCommand
 
 
 class RigDeliveryCommand(ObjectPoseSuccessCommand):
-    """Report finished deliveries for the slow board and slide tasks.
+    """Report finished deliveries for the slow lift, board and slide tasks.
 
     The pose latch remains available to diagnose earlier visits to the goal. The task's reward
     term samples its actual completion test before auto-reset, including the terminal step.

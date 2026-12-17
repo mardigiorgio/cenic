@@ -7,7 +7,8 @@
 
 The deterministic policy runs full episodes in the evaluation variant of the task (every episode from the
 home pose, no reset bank). An episode is a success when the mug stays within ``--pos_tol`` of the commanded
-goal in all three axes for the last ``--hold_steps`` steps while both pads press it. The goal is 23 cm above
+goal for the last ``--hold_steps`` steps while both pads press it. Slow pickup also checks the grip
+geometry, opposing forces and lift height throughout that window. The goal is 23 cm above
 the table, so a mug that never leaves the table cannot pass: ``--zero_policy`` replaces the checkpoint with
 zero actions and must report zero successes, which is the check that this score can fail.
 
@@ -63,8 +64,9 @@ def main() -> int:
 
     from isaaclab.utils.math import combine_frame_transforms
 
-    from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper, filter_unsupported_rsl_rl_kwargs
+    from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper, filter_unsupported_rsl_rl_kwargs, load_rsl_rl_checkpoint
 
+    from isaaclab_tasks.contrib.trossen_mug_lift import rig_pick
     from isaaclab_tasks.utils.hydra import resolve_task_config
     from isaaclab_tasks.utils.physics_presets import apply_solver_choice
 
@@ -86,6 +88,7 @@ def main() -> int:
                 env_cfg.events.reset_arm_clamp_bank.params["bank_fraction"] = 0.0
         env = gym.make(args_cli.task, cfg=env_cfg)
         u = env.unwrapped
+        pickup = "pickup" in u.reward_manager.active_terms
         dev = u.device
         env_w = RslRlVecEnvWrapper(env)
         if args_cli.zero_policy:
@@ -99,7 +102,7 @@ def main() -> int:
             runner = OnPolicyRunner(
                 env_w, filter_unsupported_rsl_rl_kwargs(agent_cfg.to_dict()), log_dir=None, device=dev
             )
-            runner.load(args_cli.checkpoint)
+            load_rsl_rl_checkpoint(runner, args_cli.checkpoint)
             policy = runner.get_inference_policy(device=dev)
 
         robot = u.scene["robot"]
@@ -136,7 +139,8 @@ def main() -> int:
                 rise = torch.zeros(n, device=dev)
                 diverged = torch.zeros(n, dtype=torch.bool, device=dev)
                 for k in range(horizon - 1):
-                    obs, _, _, _ = env_w.step(policy(obs))
+                    obs, _, done, _ = env_w.step(policy(obs))
+                    held &= ~done.bool()
                     speed = robot.data.joint_vel.torch[:, arm_ids].abs()
                     peak = torch.maximum(peak, speed)
                     fast_steps += (speed.max(dim=1).values > args_cli.slow).float()
@@ -150,6 +154,8 @@ def main() -> int:
                     if k >= horizon - 1 - args_cli.hold_steps:
                         at_goal_free &= err < args_cli.pos_tol
                         held &= (err < args_cli.pos_tol) & (weak > 0.01)
+                        if pickup:
+                            held &= rig_pick.grip_state(u).lifted
                         weak_hold = torch.minimum(weak_hold, weak)
                     for name in ("physics_diverged", "robot_abnormal"):
                         diverged |= u.termination_manager.get_term(name).bool()

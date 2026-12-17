@@ -39,7 +39,7 @@ from ..trossen_mug_slide.trossen_sim2real_cfg import (
     apply_dev_video_camera,
     apply_rig_gripper,
 )
-from . import mdp
+from . import mdp, rig_pick
 from . import standard_rewards as std
 from .trossen_mug_lift_env_cfg import GRASP_BANK_POSE, MUG_RIM_HEIGHT, MUG_RIM_RADIUS, TrossenMugLiftEnvCfg
 
@@ -366,6 +366,16 @@ class TrossenMugLiftPlantEnvCfg(TrossenMugLiftEnvCfg):
                 },
             )
         self.observations.policy.enable_corruption = False
+        if rig_pick.enabled() and not isinstance(self, TrossenMugLiftStdEnvCfg):
+            # One open-gripper practice distribution. The former second reset could
+            # give identical observations a different target for the same gripper action.
+            self.events.reset_arm_clamp_bank = None
+            self.events.reset_arm_grasp_bank.params.update(
+                pose=_deep_bank_pose(LIFT_GRASP_DEPTH), record_as="_held_started"
+            )
+            self.commands.object_pose.class_type = mdp.RigDeliveryCommand
+            self.curriculum.joint_speed_ramp = None
+            self.rewards = RimPickRewardsCfg()
 
 
 @configclass
@@ -473,6 +483,20 @@ def _deep_bank_pose(depth: float) -> dict[str, float]:
     for i, q in enumerate(_DEPTH_POSES[depth]):
         pose[f"follower_left_joint_{i}"] = q
     return pose
+
+
+@configclass
+class RimPickRewardsCfg:
+    """PPO controls the continuous gripper and all six arm joints at every step."""
+
+    pickup = RewTerm(func=rig_pick.mug_pickup, weight=1.0)
+    action_rate = RewTerm(func=mdp.action_rate_l2, weight=-1e-4)
+    arm_overspeed = RewTerm(func=slide_mdp.arm_peak_speed_over_l2, weight=-10.0)
+    early_termination = RewTerm(
+        func=mdp.is_terminated_term,
+        weight=-50.0,
+        params={"term_keys": ["robot_abnormal", "physics_diverged", "command_fault"]},
+    )
 
 
 @configclass

@@ -742,6 +742,10 @@ class TrossenMugHangStdEnvCfg(TrossenMugHangEnvCfg):
             self.rewards.progress.params["boundary_safe"] = True
             self.rewards.home_progress.params["require_stable"] = True
         if self._use_discovery():
+            from ..trossen_mug_slide.mdp import arm_peak_speed_over_l2
+
+            # The plant can exceed the command speed during a lift or a collision.
+            self.rewards.arm_overspeed = RewTerm(func=arm_peak_speed_over_l2, weight=-10.0)
             # Replace per-second income for a parked mug with bounded improvements. The two
             # reach kernels, grasp, lift and carry can pay at most 2 + 2 + 4 + 10 + 45.
             self.rewards.carry_insert.params["tip"] = HANG_BRANCH_TIP

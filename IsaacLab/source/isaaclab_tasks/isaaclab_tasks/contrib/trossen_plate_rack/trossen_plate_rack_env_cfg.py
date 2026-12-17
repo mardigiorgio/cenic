@@ -58,7 +58,7 @@ from isaaclab_tasks.contrib.trossen_mug_lift.trossen_plant_cfg import (
     rig_student_teacher_adapter,
     scale_placement,
 )
-from isaaclab_tasks.contrib.trossen_mug_slide.mdp import joint_speed_over_l2
+from isaaclab_tasks.contrib.trossen_mug_slide.mdp import arm_peak_speed_over_l2
 from isaaclab_tasks.contrib.trossen_mug_slide.trossen_sim2real_cfg import (
     S2R_DEV_VIDEO,
     _apply_actuation_dr,
@@ -667,11 +667,7 @@ class TrossenBoardPickEnvCfg(TrossenPlatePickEnvCfg):
         _apply_actuation_dr(self)
         if getattr(self.actions.arm_action, "cmd_brake", False):
             self.rewards.early_termination.params["term_keys"].append("command_fault")
-            self.rewards.arm_overspeed = RewTerm(
-                func=joint_speed_over_l2,
-                weight=-10.0,
-                params={"limit": self.actions.arm_action.cmd_vel_cap, "asset_cfg": _ARM_JOINTS},
-            )
+            self.rewards.arm_overspeed = RewTerm(func=arm_peak_speed_over_l2, weight=-10.0)
         for name in _DYNAMICS_DR_EVENTS:
             setattr(self.events, name, None)
         for term in (self.actions.arm_action, self.actions.gripper_action):

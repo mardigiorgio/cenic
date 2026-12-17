@@ -6,7 +6,8 @@
 """Score one simulated mug slide or lift from home per world. A reset always ends that world's trial.
 
 For the final 30 ticks the mug must remain within 5 cm. A slide also requires a quiet, upright mug
-on the table and the arm back at home. A lift requires the wall to stay clamped between the pads.
+on the table and the arm back at home. A slow lift requires an actual pinch on a wall or a grasp
+across the outside of the cup. Both gripping faces inside the mouth cannot count.
 With --runtime_bundle the exported student drives the simulation from joint readings alone.
 """
 
@@ -15,6 +16,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import math
 import os
 import sys
 from pathlib import Path
@@ -30,7 +32,9 @@ parser.add_argument("--task", choices=TASKS, required=True)
 parser.add_argument("--checkpoint", required=True)
 parser.add_argument("--policy", choices=("own", "teacher"), default="own")
 parser.add_argument("--runtime_bundle")
-parser.add_argument("--placement_scale", type=float)
+placement = parser.add_mutually_exclusive_group()
+placement.add_argument("--placement_scale", type=float)
+placement.add_argument("--mug_xy_m", type=float, help="Draw the mug's x and y independently within ±this many metres")
 parser.add_argument("--solver", default="icf")
 parser.add_argument("--seed", type=int, default=42)
 parser.add_argument("--num_envs", type=int, default=128)
@@ -69,7 +73,7 @@ def evaluate(env, agent_cfg, braked):
     from rsl_rl.runners import DistillationRunner, OnPolicyRunner
 
     from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper, filter_unsupported_rsl_rl_kwargs, load_rsl_rl_checkpoint
-    from isaaclab_tasks.contrib.trossen_mug_lift import mdp
+    from isaaclab_tasks.contrib.trossen_mug_lift import mdp, rig_pick
 
     u = env.unwrapped
     n = u.num_envs
@@ -94,12 +98,15 @@ def evaluate(env, agent_cfg, braked):
     arm_ids = u.action_manager.get_term("arm_action")._joint_ids
     command = u.command_manager.get_term("object_pose")
     slide = args_cli.task.startswith("IsaacContrib-Slide-")
-    delivery = u.reward_manager.get_term_cfg("delivery").func if slide else None
+    pickup = "pickup" in u.reward_manager.active_terms and not slide
+    delivery = u.reward_manager.get_term_cfg("delivery" if slide else "pickup").func if slide or pickup else None
 
-    def at_goal():
+    def at_goal(grip):
         distance, tilt = command._compute_error()
         near = distance < mdp.SUCCESS_POS_THRESHOLD
-        if args_cli.task.startswith("IsaacContrib-Lift-"):
+        if grip is not None:
+            return near & grip.lifted
+        if not slide:
             return near & mdp.clamp_grasp(u, threshold=0.01)
         # The same table, speed and return gates as the slide delivery reward.
         dq = robot.data.joint_pos.torch[:, arm_ids] - robot.data.default_joint_pos.torch[:, arm_ids]
@@ -125,6 +132,9 @@ def evaluate(env, agent_cfg, braked):
     alive = torch.ones(n, device=u.device, dtype=torch.bool)
     success = alive.clone()
     ever_placed = torch.zeros_like(alive)
+    if pickup:
+        events = {k: torch.zeros_like(alive) for k in ("both_inside", "wall_grasp", "outside_grasp", "lifted")}
+        closest = torch.full((n,), torch.inf, device=u.device)
     obs = env_w.get_observations()
     audit = MotionAudit(u)
     with torch.inference_mode():
@@ -149,16 +159,25 @@ def evaluate(env, agent_cfg, braked):
             obs, _, dones, _ = env_w.step(action)
             audit.observe(alive, targets)
             alive = alive & ~dones.bool()
+            grip = None
             if slide:
                 ever_placed |= alive & delivery._ever_placed
+            elif pickup:
+                grip = rig_pick.grip_state(u)
+                closest = torch.where(alive, torch.minimum(closest, grip.distance), closest)
+                events["both_inside"] |= alive & grip.both_inside
+                events["wall_grasp"] |= alive & grip.clamped & grip.straddling
+                events["outside_grasp"] |= alive & grip.clamped & grip.outside
+                events["lifted"] |= alive & grip.lifted
             if step >= horizon - mdp.SUCCESS_HOLD_STEPS:
-                success &= alive & at_goal()
+                success &= alive & at_goal(grip)
 
     report = {
         "task": args_cli.task,
         "checkpoint": args_cli.checkpoint,
         "policy": args_cli.policy,
         "placement_scale": args_cli.placement_scale,
+        "mug_xy_m": args_cli.mug_xy_m,
         "seed": args_cli.seed,
         "solver": args_cli.solver,
         "worlds": n,
@@ -167,9 +186,17 @@ def evaluate(env, agent_cfg, braked):
         "success_at_end": int(success.sum()),
         "motion": audit.report(),
     }
+    if delivery is not None and not torch.equal(success, alive & delivery._stable):
+        raise RuntimeError("Training and independent final-hold evaluation disagree")
+    if pickup:
+        report.update({f"ever_{key}": int(flag.sum()) for key, flag in events.items()})
+        finite = closest[torch.isfinite(closest)]
+        report["closest_grasp_median_m"] = float(finite.median()) if finite.numel() else None
+        # Lift has no upright requirement. Show tilt for completed deliveries separately.
+        with torch.inference_mode():
+            tilt = torch.rad2deg(command._compute_error()[1][success])
+        report["held_tilt_median_deg"] = float(tilt.median()) if tilt.numel() else None
     if slide:
-        if not torch.equal(success, alive & delivery._stable):
-            raise RuntimeError("Slide training and independent final-hold evaluation disagree")
         report["ever_placed"] = int(ever_placed.sum())
         report["placed_at_end"] = int((alive & (delivery.stage == 1)).sum())
     if runtimes is not None:
@@ -197,6 +224,11 @@ def main():
             from isaaclab_tasks.contrib.trossen_mug_lift.trossen_plant_cfg import placement_fraction
 
             placement_fraction(env_cfg, args_cli.placement_scale)
+        if args_cli.mug_xy_m is not None:
+            shift = args_cli.mug_xy_m
+            if not math.isfinite(shift) or shift < 0:
+                parser.error("--mug_xy_m must be a finite non-negative distance")
+            env_cfg.events.reset_object_position.params["pose_range"].update(x=(-shift, shift), y=(-shift, shift))
         env_cfg.curriculum = None
         env_cfg.observations.policy.enable_corruption = False
         if getattr(env_cfg.observations, "student", None) is not None:

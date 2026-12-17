@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-3-Clause
-"""CPU regression checks for the slow board and slide metrics and rewards."""
+"""CPU regression checks for the slow lift, board and slide metrics and rewards."""
 
 import unittest
 from types import SimpleNamespace as State
@@ -10,6 +10,7 @@ import torch
 from isaaclab.utils.math import quat_apply
 
 from isaaclab_tasks.contrib.trossen_mug_lift import mdp as lift
+from isaaclab_tasks.contrib.trossen_mug_lift import rig_pick
 from isaaclab_tasks.contrib.trossen_mug_lift import standard_rewards as rewards
 from isaaclab_tasks.contrib.trossen_mug_slide import mdp as slide
 from isaaclab_tasks.contrib.trossen_plate_rack import mdp as board
@@ -65,6 +66,82 @@ class DeliveryTest(unittest.TestCase):
         with patch.object(lift.ObjectPoseSuccessCommand, "reset", return_value={}):
             self.cmd.reset(ids)
         return self.env.extras["log"]
+
+    def test_mug_grip_requires_valid_geometry_even_with_pad_forces(self):
+        # Measured examples include a wall pinch and an outside grip about 76 mm wide.
+        # Both pads in the bore and two pads on the same exterior wall must fail.
+        pads = torch.tensor(
+            [
+                [[0.031, 0, 0.068], [0.039, 0, 0.068]],
+                [[-0.038, 0, 0.069], [0.038, 0, 0.069]],
+                [[-0.027, 0, 0.066], [0.030, 0, 0.066]],
+                [[0.038, -0.01, 0.064], [0.038, 0.01, 0.064]],
+            ]
+        )
+        env = self.env
+        env.scene["object"].data.default_root_state = State(torch=torch.zeros_like(self.xyz))
+        self.xyz[:, 2] = 0.05
+        self.cmd.cfg = State(hold_force_range=(0.01, 400))
+        active = torch.ones(4, dtype=torch.bool)
+        with (
+            patch.object(rig_pick, "pad_positions", return_value=pads),
+            patch.object(lift, "clamp_grasp", return_value=active),
+            patch.object(lift, "opposed_grasp", return_value=active.clone()),
+        ):
+            state = rig_pick.grip_state(env)
+            self.assertEqual(state.straddling.tolist(), [True, False, False, False])
+            self.assertEqual(state.outside.tolist(), [False, True, False, False])
+            self.assertEqual(state.both_inside.tolist(), [False, False, True, False])
+            self.assertEqual(state.lifted.tolist(), [True, True, False, False])
+            active[0] = False  # Contacts with the wrong force directions.
+            pads[1, :, 2] = 0.101  # Above the rim.
+            self.assertFalse(rig_pick.grip_state(env).clamped.any())
+
+    def test_mug_partial_lift_requires_grip_and_pays_each_height_once(self):
+        self.cmd._compute_error = lambda: (torch.full((4,), 0.22), torch.zeros(4))
+        self.cmd._compute_success = lambda d, tilt: d < 0.05
+        term = rig_pick.mug_pickup(State(), self.env)
+        valid = torch.tensor([True, False, True, True])
+        rise = torch.zeros(4)
+        state = rig_pick.GripState(torch.zeros(4), torch.ones(4), valid, torch.zeros_like(valid), ~valid, valid, rise)
+        with patch.object(rig_pick, "grip_state", return_value=state):
+            term(self.env)
+            rise[:] = 0.01
+            reward = term(self.env)
+            self.assertGreater(reward[0], 0)
+            self.assertLess(reward[1], 0)
+            self.assertFalse(state.lifted.any())
+            rise[:] = 0.0
+            term(self.env)
+            rise[:] = 0.01
+            self.assertEqual(term(self.env)[0], 0)
+
+    def test_mug_final_hold_excludes_practice_and_cannot_pay_for_inside_contacts(self):
+        env = self.env
+        env._held_started = torch.tensor([False, False, False, True])
+        self.cmd._compute_error = lambda: (torch.zeros(4), torch.zeros(4))
+        self.cmd._compute_success = lambda d, tilt: d < 0.05
+        term = rig_pick.mug_pickup(State(), env)
+        valid = torch.tensor([True, True, False, True])
+        state = rig_pick.GripState(
+            torch.zeros(4), torch.ones(4), valid, torch.zeros_like(valid), ~valid, valid, torch.ones(4)
+        )
+        with patch.object(rig_pick, "grip_state", return_value=state):
+            for _ in range(29):
+                reward = term(env)
+                self.assertEqual(reward[0], 0)
+                self.assertLess(reward[2], 0)
+            self.assertFalse(term._stable.any())
+            self.assertEqual(term(env)[0], 24)
+            valid[1] = False
+            term(env)
+            logs = self.finish()
+            self.assertAlmostEqual(logs["Metrics/success_rate"], 1 / 3)
+            self.assertAlmostEqual(logs["Metrics/lift_both_inside"], 1 / 3)
+            self.assertEqual(logs["Metrics/practice_success_rate"], 1.0)
+            term.reset(torch.tensor([0, 2]))
+            self.assertEqual(term._stable.tolist(), [False, False, False, True])
+            self.assertFalse(term._ever[2].any())
 
     def test_full_pad_grip_rejects_tip_same_side_and_skew(self):
         env = self.env
@@ -161,6 +238,32 @@ class DeliveryTest(unittest.TestCase):
         self.dq[:, 0] = torch.tensor([0.0, 0.5, -0.6, float("nan")])
         loss = slide.joint_speed_over_l2(self.env, 0.5, State(name="robot", joint_ids=slice(None)))
         torch.testing.assert_close(loss, torch.tensor([0.0, 0.0, 0.01, 0.0]))
+
+    def test_arm_peak_includes_intermediate_and_final_speed_then_clears(self):
+        robot = self.env.scene["robot"]
+        robot.set_joint_position_target = robot.set_joint_velocity_target = lambda *args, **kwargs: None
+        arm = State(
+            cfg=State(cmd_vel_cap=0.5, delay_like=None),
+            _asset=robot,
+            _joint_ids=[0, 1],
+            _substep=0,
+            _peak_speed=torch.zeros(4, 2),
+            _delay_env=None,
+            _delay_substeps=0,
+            _target=torch.zeros(4, 2),
+            _vel=torch.zeros(4, 2),
+        )
+        self.env.action_manager = State(get_term=lambda name: arm)
+        self.dq[:, 2] = 2.0  # Outside the selected arm joints.
+        slide.FirmwareJointPositionAction.apply_actions(arm)
+        self.dq[0, 0] = -0.8
+        slide.FirmwareJointPositionAction.apply_actions(arm)
+        self.dq[0, :2] = torch.tensor([0.5, 0.7])
+        torch.testing.assert_close(slide.arm_peak_speed_over_l2(self.env), torch.tensor([0.13, 0.0, 0.0, 0.0]))
+        arm._substep = 0
+        self.dq.zero_()
+        slide.FirmwareJointPositionAction.apply_actions(arm)
+        self.assertEqual(slide.arm_peak_speed_over_l2(self.env).sum(), 0)
 
     def test_slide_requires_continuous_placement_and_home(self):
         env = self.env

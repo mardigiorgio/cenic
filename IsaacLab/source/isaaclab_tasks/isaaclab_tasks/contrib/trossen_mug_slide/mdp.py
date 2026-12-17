@@ -885,6 +885,8 @@ class FirmwareJointPositionAction(JointPositionAction):
         self._q_last = torch.zeros(n, d, device=dev)  # the joints' positions at the last command
         self._cmd_move = torch.zeros(n, d, device=dev)  # the command's own move over the last period
         self._cmd_fault = torch.zeros(n, dtype=torch.bool, device=dev)
+        # Read-only feedback for the slow rig reward. The command law is unchanged.
+        self._peak_speed = torch.zeros_like(self._vel) if cfg.cmd_brake else None
         if cfg.cmd_brake:
             limits = (self._period, cfg.cmd_vel_cap, cfg.cmd_acc_cap, cfg.cmd_lead)
             if not all(math.isfinite(x) and x > 0.0 for x in limits):
@@ -1038,6 +1040,12 @@ class FirmwareJointPositionAction(JointPositionAction):
         return cmd
 
     def apply_actions(self):
+        if self._peak_speed is not None:
+            speed = self._asset.data.joint_vel.torch[:, self._joint_ids].abs()
+            if self._substep == 0:
+                self._peak_speed.copy_(speed)
+            else:
+                torch.maximum(self._peak_speed, speed, out=self._peak_speed)
         delay_env = self._delay_env
         if self.cfg.delay_like is not None:
             delay_env = self._env.action_manager.get_term(self.cfg.delay_like)._delay_env
@@ -1078,6 +1086,8 @@ class FirmwareJointPositionAction(JointPositionAction):
             self._vel_prev[env_ids] = 0.0
         self._cmd_fresh[env_ids] = True
         self._cmd_fault[env_ids] = False
+        if self._peak_speed is not None:
+            self._peak_speed[env_ids] = 0
         self._rel_goal[env_ids] = default
         if self.cfg.binary:
             # the latch starts as the episode starts: closed if the joints stand nearer the closed goal than the open
@@ -1312,6 +1322,17 @@ def joint_speed_over_l2(
     asset = env.scene[asset_cfg.name]
     qd = asset.data.joint_vel.torch[:, asset_cfg.joint_ids]
     return _finite(torch.sum(torch.clamp(torch.abs(qd) - limit, min=0.0) ** 2, dim=1))
+
+
+def arm_peak_speed_over_l2(env: ManagerBasedRLEnv) -> torch.Tensor:
+    """Penalize each arm joint's peak excess speed once per control period."""
+    arm = env.action_manager.get_term("arm_action")
+    # apply_actions samples before each available physics step. Include the last
+    # step's result here, including on backends that step a whole period at once.
+    speed = arm._asset.data.joint_vel.torch[:, arm._joint_ids].abs()
+    if arm._peak_speed is not None:
+        speed = torch.maximum(speed, arm._peak_speed)
+    return _finite((speed - arm.cfg.cmd_vel_cap).clamp_min(0).square().sum(dim=1))
 
 
 def arm_command_speed_over_l2(env: ManagerBasedRLEnv, limit: float, term_name: str = "arm_action") -> torch.Tensor:
