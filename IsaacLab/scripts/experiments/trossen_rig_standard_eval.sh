@@ -100,13 +100,17 @@ if task in ("slide", "lift"):
     print(f"   ended early {r['ended_early']} of {r['worlds']}")
 elif task == "tree":
     if "pre-grasp" not in r["levels"]:
-        for level, record in sorted(r["levels"].items(), key=lambda pair: int(pair[0])):
+        for level, record in sorted(r["levels"].items(), key=lambda pair: float(pair[0]) if pair[0] != "practice" else 0):
+            if "thread_attempt" in record:
+                print(f"   level {level} entries {record['thread_attempt']}, then toppled {record['thread_then_topple']}, stable at end {record['stable_hang_at_end']}")
             print(f"   level {level} held and home {record['success_at_end']} of {record['worlds']}")
         print(f"   {path}")
         sys.exit(0)
     row = r["levels"]["pre-grasp"]
     end = row.get("hung_worlds_at_end", {})
-    print(f"   hung {row['hung']} of {row['worlds']}; not hung: {row['not_hung']}")
+    if "thread_attempt" in row:
+        print(f"   entries {row['thread_attempt']}, then toppled {row['thread_then_topple']}, stable at end {row['stable_hang_at_end']} of {row['worlds']}")
+    print(f"   ever hung {row['hung']} of {row['worlds']}, other outcomes {row['not_hung']}")
     print(f"   seconds to hung (p10, median, p90): {row.get('seconds_to_hung_p10_median_p90')}")
     print(f"   still hanging at the end with the arm off: {end.get('still_hanging_arm_off')}")
     print(f"   arm to home at the end [rad] (p10, median, p90): {end.get('arm_to_home_rad_p10_median_p90')}")

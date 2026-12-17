@@ -161,8 +161,8 @@ independent verification on the rig. These software checks are not a safety syst
 
 - The slide return reward now requires the mug to remain settled at the goal.
 - The lift student trains from home, avoiding grasp-bank offsets it cannot observe.
-- Board and tree each use 30% recorded starts by default. These are existing simulation
-  reset states in JSON. No new demonstration or camera recording is required.
+- Board and tree each use 30% practice starts by default, drawn from existing simulated
+  poses. The tree also interpolates poses along the last part of the approach.
 - The board curriculum advances on a sustained clamped hold at the goal.
 - The tree curriculum uses a 0.55 to 1.0 kg starting bracket and progresses to the
   configured target bracket. Insertion guidance projects the branch radius through
@@ -172,6 +172,43 @@ independent verification on the rig. These software checks are not a safety syst
   `task_done` also requires the arm to remain home.
 - These settings are training hypotheses. The historical results in sections 4 and 5
   predate this profile.
+
+### Reading mug-tree results
+
+The slow `TASK=tree` launcher sets `S2R_HANG_DISCOVERY=1`. The default practice
+starts put the clamped mug 3.5 to 108 mm outside the branch tip. Set
+`S2R_HANG_DISCOVERY=0` to compare with the earlier reward and start distribution
+under the same command limits. Use a fresh run when comparing learning curves.
+
+Pickup and approach pay only for improvements over the episode's previous best.
+The first entry pays 30 once and the first 20 mm of increasing depth pay up to 20
+more. The branch must cross the handle opening while the mug is held or within
+three steps of losing the grip. The mug must also pass the tip's previous position.
+Tree motion costs up to 20 per episode. The tilt and shift limits still end an
+episode, and a failed attempt keeps its entry reward. A released, supported,
+settled hang pays only after 30 continuous control steps.
+
+Training logs use the last completed episode per world. The following rates
+cover starts with the mug on the table. The corresponding `Metrics/practice_*`
+series cover the saved and interpolated starts separately.
+
+| Metric | What counts |
+|---|---|
+| `Metrics/thread_attempt` | The policy earned a fresh entry during the episode |
+| `Metrics/thread_then_topple` | Entry and a tilt or shift termination in the same episode, including the same step |
+| `Metrics/hang_success` | A continuous hang over the last 30 steps of a surviving episode |
+| `Metrics/hung_and_home` | The same final hang with the arm home throughout |
+
+The policy probe retains `hung` for any earlier sustained hang. Use
+`stable_hang_at_end` for the final hang and `success_at_end` for the full task.
+To inspect contact exploration in isolation, run the following from `IsaacLab`
+with `CKPT` set to a teacher checkpoint.
+
+```bash
+TASK=tree STARTS=start CKPT="$CKPT" TAG_SUFFIX=-practice \
+  PROBE_ARGS="--stochastic --held_level 2.35 2.4 2.5 2.75 3 4 5 --seconds 2" \
+  scripts/experiments/trossen_rig_standard_eval.sh
+```
 
 ## 7. Board and tree with every body free (2026-12-10)
 
@@ -197,8 +234,8 @@ TASK=board scripts/experiments/trossen_rig_standard.sh
 TASK=tree scripts/experiments/trossen_rig_standard.sh
 ```
 
-The tree on the outcome reward (`trossen_mug_tree/hang_outcome.py`, `trossen_hang_outcome_cfg.py`): same scene,
-observations, actions, starts and terminations as `TASK=tree`; only the reward and the learner's noise differ. One
+The tree on the outcome reward (`trossen_mug_tree/hang_outcome.py`, `trossen_hang_outcome_cfg.py`) keeps the
+original recorded starts. It uses its own rewards and learner noise with the same scene, actions and terminations. One
 run (r36) trained on its first form, a single payment for the hang and the arm home together, and did not learn the
 task. One run (r37) trained on the two-part form without the hold time and the share for staying at home; no policy
 has been trained on the form below.
@@ -220,7 +257,7 @@ TASK=tree-outcome scripts/experiments/trossen_rig_standard.sh
   A single payment for the whole task leaves a hang short of home worth nothing to the learner once its critic has
   learned the guidance potential (potential-based shaping is equivalent to initialising the value function, Wiewiora
   2003), so the hang is unlearned before the return home is found.
-- **Curves.** `Curriculum/task_success`: episodes from the table that hang the mug. `Curriculum/task_done`: episodes
+- **Outcome curves.** `Curriculum/task_success` counts episodes from the table that hang the mug. `Curriculum/task_done` counts episodes
   from the table that hang it and bring the arm home. `Metrics/way_home`: share of the way home paid. Both
   `Metrics/hang_success` and `Metrics/task_done` also count the recorded mid-task starts.
 - **Constraints.** A handle arriving faster than its distance from the branch allows, a force on the tree above its

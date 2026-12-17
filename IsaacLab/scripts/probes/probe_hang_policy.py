@@ -25,6 +25,9 @@ and each arm joint's margin to its command limit. Printed per start level.
 The standard and Outcome tasks also report success_at_end, the number of first episodes in which the mug stayed
 hung and the arm stayed home for the final 30 policy steps. The slow profile evaluates through the step before
 timeout and gives the approach from home its own time.
+With discovery enabled, thread_attempt counts new entries, thread_then_topple counts those followed
+by a tree-limit termination, and stable_hang_at_end requires a final sustained hang. With --train_cfg
+the practice starts are reported separately from the table starts.
 
     ./isaaclab.sh -p scripts/probes/probe_hang_policy.py --checkpoint <model.pt> --solver icf-adaptive physics=newton
 """
@@ -45,7 +48,7 @@ parser.add_argument("--solver", type=str, default="icf-adaptive")
 parser.add_argument("--checkpoint", type=str, required=True)
 parser.add_argument("--num_envs", type=int, default=256)
 parser.add_argument(
-    "--held_level", type=int, nargs="+", default=None, help="worlds start from these levels of the recorded-start file"
+    "--held_level", type=float, nargs="+", default=None, help="recorded or practice levels, e.g. 2.35 2.4 2.5 2.75 3"
 )
 parser.add_argument(
     "--seconds", type=float, help="total seconds including handover (default: full slow episode or 15.5 s)"
@@ -249,6 +252,7 @@ def main() -> int:
     from isaaclab_tasks.contrib.trossen_mug_tree.trossen_sim2real_cfg import (  # noqa: PLC0415
         _HANG_HELD_STARTS,
         _STD_GATE,
+        _approach_starts,
         HANG_APPROACH_SPEED_CAP,
         HANG_APPROACH_SPEED_FLOOR,
         HANG_APPROACH_TIME_S,
@@ -331,7 +335,8 @@ def main() -> int:
                 bank.params["safe_yaw_range"] = (a + off, b + off)
         levels = None
         if args_cli.held_level is not None:
-            levels = [st for st in _HANG_HELD_STARTS if st["level"] in args_cli.held_level]
+            starts = {st["level"]: st for st in _HANG_HELD_STARTS + _approach_starts()}
+            levels = [starts[k] for k in args_cli.held_level]
             env_cfg.events.reset_held_start.params["fraction"] = 1.0
             env_cfg.events.reset_held_start.params["trajectory"] = levels
         if args_cli.seed is not None:
@@ -415,6 +420,8 @@ def main() -> int:
         gate = {k: _STD_GATE[k] for k in ("branch_base_env", "branch_axis_env")}
         s_range = _STD_GATE["s_range"]
         hung_term = u.reward_manager.get_term_cfg("hung").func
+        discovery = u.reward_manager.get_term_cfg("hung").params.get("require_entry", False)
+        entry = u.reward_manager.get_term_cfg("progress").func if discovery else None
 
         print(
             f"[hang-policy] visualizers {[type(v).__name__ for v in u.sim.visualizers]}, continuous rendering {bool(u.sim.is_rendering)}, physics runs the decimation loop {bool(u._physics_handles_decimation)}, recorded-start skip {u.cfg.events.reset_held_start.params.get('skip_env_ids')}",
@@ -467,7 +474,14 @@ def main() -> int:
                         )
                         row = tally.setdefault(key, {"episodes": 0, "hung": 0})
                         row["episodes"] += 1
-                        row["hung"] += int(latched_prev[e])
+                        if discovery:
+                            _, _, attempt, fell, stable, home = hung_term.finished[e].tolist()
+                            row["thread_attempt"] = row.get("thread_attempt", 0) + int(attempt)
+                            row["thread_then_topple"] = row.get("thread_then_topple", 0) + int(fell)
+                            row["hung"] += int(stable)
+                            row["hung_and_home"] = row.get("hung_and_home", 0) + int(home)
+                        else:
+                            row["hung"] += int(latched_prev[e])
                         nm = names_t[int(cause[e])] if int(cause[e]) >= 0 else "unknown"
                         row[nm] = row.get(nm, 0) + 1
                         if nm == "tree_toppled":
@@ -511,6 +525,8 @@ def main() -> int:
             return 0
         z0 = (obj.data.root_pos_w.torch - origins)[:, 2].clone()
         group = torch.full((n,), -1, dtype=torch.long, device=dev)
+        if levels is None and args_cli.train_cfg and hasattr(u, "_held_started"):
+            group[u._held_started] = -2
         if levels is not None:
             # Several return poses have the same mug pose and different arm configurations.
             arm = u.action_manager.get_term("arm_action")
@@ -523,6 +539,7 @@ def main() -> int:
                 torch.cdist(key, ref).argmin(dim=1)
             ]
         alive = torch.ones(n, dtype=torch.bool, device=dev)
+        attempted = torch.zeros_like(alive)
         ever = {k: torch.zeros(n, dtype=torch.bool, device=dev) for k in ("held", "lifted", "threaded", "hung")}
         hung_step = torch.full((n,), -1, dtype=torch.long, device=dev)
         min_pre = torch.full((n,), float("inf"), device=dev)
@@ -720,7 +737,9 @@ def main() -> int:
                     audit.observe(alive, targets)
             # what each reward term paid this step, in the worlds still in their first episode
             paid_now = rm_._step_reward * float(u.step_dt)
-            paid += torch.where((alive & ~dones.bool()).unsqueeze(-1), paid_now, torch.zeros_like(paid_now))
+            # The reward buffer still holds the terminal step, but the scene already shows a new episode.
+            live = alive & ~dones.bool()
+            paid += torch.where(alive.unsqueeze(-1), paid_now, torch.zeros_like(paid_now))
             tree_now_p, tree_now_q = tree.data.root_pos_w.torch.clone(), tree.data.root_quat_w.torch.clone()
             q_sign = torch.where((tree_now_q * tree_prev_q).sum(dim=-1, keepdim=True) < 0.0, -1.0, 1.0)
             moved = torch.stack(
@@ -792,24 +811,28 @@ def main() -> int:
             threaded = branch_through_handle(u, gate["branch_base_env"], gate["branch_axis_env"], s_range)
             rise = (obj.data.root_pos_w.torch - origins)[:, 2] - z0
             latched = hung_term._succeeded.clone()
-            newly = latched & alive & ~ever["hung"]
+            newly = latched & live & ~ever["hung"]
             hung_step[newly] = step
-            ever["held"] |= held & alive
-            ever["lifted"] |= (rise > 0.04) & held & alive
-            ever["threaded"] |= threaded & alive
-            ever["hung"] |= latched & alive
+            ever["held"] |= held & live
+            ever["lifted"] |= (rise > 0.04) & held & live
+            if discovery:
+                attempted |= entry.entered_now & alive
+                ever["threaded"] |= entry.threaded_now & alive
+            else:
+                ever["threaded"] |= threaded & live
+            ever["hung"] |= latched & live
             pre = hang.pre_insert_keypoint_distance(u, HANG_PRE_INSERT_POSE, HANG_MUG_KEYPOINTS)
-            min_pre = torch.where(alive & held, torch.minimum(min_pre, pre), min_pre)
+            min_pre = torch.where(live & held, torch.minimum(min_pre, pre), min_pre)
             if args_cli.per_env_out or args_cli.series_out:
                 # the mug's pose in the wrist link's frame: how it sits in the hand
                 qw = robot_h.data.body_quat_w.torch[:, wrist_h]
                 in_q = _qmul(_qconj(qw), obj.data.root_quat_w.torch)
                 in_p = _qapply(_qconj(qw), obj.data.root_pos_w.torch - robot_h.data.body_pos_w.torch[:, wrist_h])
             if args_cli.per_env_out:
-                first = (rise > 0.04) & held & alive & (hand["lift_step"] < 0)
+                first = (rise > 0.04) & held & live & (hand["lift_step"] < 0)
                 hand["lift_q"][first], hand["lift_p"][first] = in_q[first], in_p[first]
                 hand["lift_step"][first] = float(step)
-                on = held & alive
+                on = held & live
                 hand["last_q"][on], hand["last_p"][on] = in_q[on], in_p[on]
                 hand["last_held_step"][on] = float(step)
                 hand["last_held_pre"][on] = pre[on]
@@ -914,7 +937,9 @@ def main() -> int:
                 # a world that ended on this step already shows its next episode: keep the step before
                 last[key] = torch.where(alive & ~dones.bool(), val, prev)
             alive &= ~dones.bool()
-            if step > steps - 30:
+            if discovery:
+                success_at_end = alive & hung_term._home_stable & (steps - handover >= 30)
+            elif step > steps - 30:
                 q_now = robot_h.data.joint_pos.torch[:, arm_term._joint_ids]
                 home = torch.linalg.vector_norm(q_now - home_q, dim=-1) < HANG_HOME_TOL
                 success_at_end &= alive & hung_term._holds & home
@@ -1110,13 +1135,21 @@ def main() -> int:
                 "end_margin": margin,
                 **{f"hand_{k}": v for k, v in hand.items()},
             }
+            if discovery:
+                per_env.update(
+                    thread_attempt=attempted,
+                    thread_then_topple=attempted & toppled,
+                    stable_hang_at_end=alive & hung_term._stable,
+                )
             with open(args_cli.per_env_out, "w") as f:
                 json.dump({k: (v.tolist() if torch.is_tensor(v) else v) for k, v in per_env.items()}, f)
+        scored = group != -2 if levels is None else torch.ones_like(alive)
         report = {
             "checkpoint": args_cli.checkpoint,
             "num_envs": n,
+            "scored_worlds": int(scored.sum()),
             "policy_steps": step_count,
-            "success_at_end": int(success_at_end.sum()),
+            "success_at_end": int((success_at_end & scored).sum()),
             "motion": audit.report() if audit is not None else {},
             "placement_fraction_of_the_tasks_own": placement_frac,
             "teacher_labels": bool(args_cli.teacher_labels),
@@ -1166,6 +1199,10 @@ def main() -> int:
                     names[c]: int(((cls == c) & m & ~ok).sum()) for c in range(6) if int(((cls == c) & m & ~ok).sum())
                 },
             }
+            if discovery:
+                row["thread_attempt"] = int((attempted & m).sum())
+                row["thread_then_topple"] = int((attempted & toppled & m).sum())
+                row["stable_hang_at_end"] = int((alive & hung_term._stable & m).sum())
             if levels is None:
                 row["motion"] = report["motion"]
             q3t = torch.tensor([0.1, 0.5, 0.9], device=dev)
@@ -1256,7 +1293,7 @@ def main() -> int:
                 row["carried_not_hung_at_end"]["arm_joints_median"] = [
                     round(float(x), 3) for x in q_arm[stuck].median(dim=0).values
                 ]
-            label = "pre-grasp" if levels is None else str(g)
+            label = {-1: "pre-grasp", -2: "practice"}[g] if levels is None else f"{g:g}"
             report["levels"][label] = row
             print(f"[hang-policy] start {label}: {json.dumps(row)}", flush=True)
         if feed is not None:

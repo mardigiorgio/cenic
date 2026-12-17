@@ -197,6 +197,9 @@ class TrossenMugHangOutcomeEnvCfg(TrossenMugHangStdEnvCfg):
     """The rig-standard hang with the outcome reward: no income per second, no charges and no schedules on them. The
     tree's heavy-to-real mass curriculum and the recorded starts stay; the critic also sees the episode's survival."""
 
+    def _use_discovery(self):
+        return False
+
     def __post_init__(self):
         if (
             HANG_SLIP_COST > 0.0

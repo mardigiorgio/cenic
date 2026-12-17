@@ -135,6 +135,7 @@ TREE_MASS_RAMP_ITERS = (-_RAMP_DONE, int(800 * _CURR) - _RAMP_DONE)
 # succeeds. S2R_TREE_DIFFICULTY is where a resumed run takes the difficulty up again (0 the heavy tree, 1 the real).
 # Favor a light free-standing tree from the first attempt. Legacy reproductions keep the old mass ramp.
 _SLOW_RIG = os.environ.get("S2R_RIG_PROFILE") == "slow"
+_HANG_DISCOVERY = _SLOW_RIG and os.environ.get("S2R_HANG_DISCOVERY", "1") == "1"
 HANG_TREE_MASS_SCALE_START = (0.55 / TREE_MASS_KG, 1.0 / TREE_MASS_KG) if _SLOW_RIG else (20.0, 30.0)
 HANG_TREE_DIFFICULTY_INITIAL = float(os.environ.get("S2R_TREE_DIFFICULTY", "0.0"))
 TREE_TOPPLE_RAMP_ITERS = (int(300 * _CURR), int(700 * _CURR))
@@ -508,6 +509,24 @@ def _loop_along_branch(pose7) -> float:
 # the branch (level 0).
 HANG_INSERT_S_START = _loop_along_branch(HANG_PRE_INSERT_POSE)
 HANG_INSERT_S_END = _loop_along_branch(next(st for st in _HANG_HELD_STARTS if st["level"] == 0)["object_pose"])
+
+
+def _approach_starts():
+    """Practice outside the tip, from 3.5 to 108 mm away. Preserve the recorded clamp along the approach."""
+    levels = {state["level"]: state for state in _HANG_HELD_STARTS}
+    a, b = levels[3], levels[2]
+    starts = [a, levels[4], levels[5]]
+    pa, pb = a["object_pose"], b["object_pose"]
+    sign = -1 if sum(x * y for x, y in zip(pa[3:], pb[3:], strict=True)) < 0 else 1
+    for t in (0.25, 0.5, 0.6, 0.65):
+        xyz = [(1 - t) * x + t * y for x, y in zip(pa[:3], pb[:3], strict=True)]
+        quat = [(1 - t) * x + t * sign * y for x, y in zip(pa[3:], pb[3:], strict=True)]
+        norm = math.hypot(*quat)
+        pose = {k: (1 - t) * v + t * b["pose"][k] for k, v in a["pose"].items()}
+        starts.append({"level": 3 - t, "pose": pose, "object_pose": xyz + [v / norm for v in quat]})
+    return starts
+
+
 # Mug keypoints in its body frame: base centre, rim centre, handle-loop centre.
 HANG_MUG_KEYPOINTS = ((0.0, 0.0, 0.0), (0.0, 0.0, MUG_RIM_HEIGHT), tuple(mdp._LOOP_CENTER_B))
 # Return lost per meter the tree is slid (per radian it is turned or tipped, a tenth of it): about half a second of
@@ -688,6 +707,9 @@ class TrossenMugHangStdEnvCfg(TrossenMugHangEnvCfg):
     limiter comes from S2R_CMD_*), 16 s episodes for the limited motion, starts at the deeper pre-grasp and along
     the recorded pick and carry, and the standard hang reward whole."""
 
+    def _use_discovery(self):
+        return _HANG_DISCOVERY
+
     def __post_init__(self):
         super().__post_init__()
         _apply_teacher_dr(self)
@@ -719,6 +741,26 @@ class TrossenMugHangStdEnvCfg(TrossenMugHangEnvCfg):
             self.rewards.hung.params.update(home_cfg=_ARM_JOINTS, home_tol=HANG_HOME_TOL)
             self.rewards.progress.params["boundary_safe"] = True
             self.rewards.home_progress.params["require_stable"] = True
+        if self._use_discovery():
+            # Replace per-second income for a parked mug with bounded improvements. The two
+            # reach kernels, grasp, lift and carry can pay at most 2 + 2 + 4 + 10 + 45.
+            self.rewards.carry_insert.params["tip"] = HANG_BRANCH_TIP
+            for name, weight in (("reach", 2), ("reach_coarse", 2), ("grasp", 4), ("lifted", 10), ("carry_insert", 30)):
+                measure = getattr(self.rewards, name)
+                measure.func = hang.best_progress
+                measure.params = {"measure": name, "parameters": measure.params}
+                measure.weight = float(weight)
+            self.rewards.progress = RewTerm(
+                func=hang.thread_discovery,
+                params={"entry_reward": 30.0, "depth_reward": 20.0, "depth_m": 0.02, **_HELD, **_STD_GATE},
+                weight=1.0,
+            )
+            self.rewards.released.weight = 0.0
+            self.rewards.tree_push.func = hang.discovery_tree_motion
+            self.rewards.tree_push.params["max_cost"] = 20.0
+            self.rewards.hung.params["require_entry"] = True
+            # The hung term logs the end-of-episode home window separately for each source.
+            self.rewards.home.params["log_as"] = None
         if getattr(self.actions.arm_action, "cmd_brake", False):
             self.rewards.early_termination.params["term_keys"].append("command_fault")
         self.terminations.task_complete = None
@@ -784,11 +826,8 @@ class TrossenMugHangStdEnvCfg(TrossenMugHangEnvCfg):
         self.observations.policy.object_position.params = {"lower": HANG_WORKSPACE_LOWER, "upper": HANG_WORKSPACE_UPPER}
         # the hang's goal follows the tree, so a camera measures it as it measures the mug
         apply_rig_actor_observations(self, measured_goal=True)
-        # Starts along the recorded pick, carry and threading (reference-state initialisation, Peng et al. 2018;
-        # resets to demonstration states, Nair et al. 2018): the mug held threaded on the branch, back off it, back
-        # along the carry and down to the clamp on the table, and (below level 0) the return home: the mug just let go
-        # with the open hand beside it, then the mug hanging at rest with the arm at stations on the way home and at
-        # home; every phase is practised from the first iteration.
+        # For discovery, sample only the unthreaded approach. The original reference states include
+        # the pick, carry, threaded mug and (below level 0) release and return home.
         # Defined last, so the event runs after the tree's placement randomization, which the states do not allow for.
         held = _HANG_HELD_STARTS
         if _HANG_HELD_LEVELS:
@@ -796,6 +835,8 @@ class TrossenMugHangStdEnvCfg(TrossenMugHangEnvCfg):
             held = [st for st in held if lowest <= st["level"] <= highest]
             if not held:
                 raise ValueError(f"S2R_HANG_HELD_LEVELS={_HANG_HELD_LEVELS} keeps no recorded start")
+        elif self._use_discovery():
+            held = _approach_starts()
         self.events.reset_held_start = EventTerm(
             func=hang.reset_held_start,
             mode="reset",

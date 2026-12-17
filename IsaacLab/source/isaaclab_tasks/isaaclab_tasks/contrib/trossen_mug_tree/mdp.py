@@ -94,13 +94,19 @@ def branch_through_handle(
     """Bool per env: the goal branch's AXIS passes through the mug's handle
     opening -- the topological fact of hanging, which no pose kernel can fake.
 
-    The branch is static in the env frame; its axis is expressed in the mug
-    body frame and intersected with the handle plane (y = 0). The crossing
+    The live branch axis is expressed in the mug body frame and intersected
+    with the handle plane (y = 0). The crossing
     must land inside the measured loop opening AND within the branch's own
     length, so leaning against the trunk or hovering at the right pose with
     the loop clear earns nothing.
     """
-    obj = env.scene[object_cfg.name]
+    inside, _, _, _ = handle_crossing(env, branch_base_env, branch_axis_env, s_range, object_cfg.name)
+    return inside
+
+
+def handle_crossing(env, branch_base_env, branch_axis_env, s_range, object_name="object"):
+    """Return the live threading test, handle-plane station, branch direction in the mug and world-space tip."""
+    obj = env.scene[object_name]
     p = obj.data.root_pos_w.torch - env.scene.env_origins
     q = obj.data.root_quat_w.torch
     qi = quat_inv(q)
@@ -119,7 +125,7 @@ def branch_through_handle(
         & (s < s_range[1])
         & (d[:, 1].abs() > 1e-6)
     )
-    return inside
+    return inside, s, d, b0 + s_range[1] * ax + env.scene.env_origins
 
 
 def hung_object_pose_match(env, pos_std, command_name, branch_base_env, branch_axis_env):

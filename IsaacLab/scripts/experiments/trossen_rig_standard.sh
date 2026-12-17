@@ -22,7 +22,8 @@
 #   S2R_TREE_DIFFICULTY                          tree, resumed runs: where the tree-weight curriculum stood (0 = the
 #                                                heavy start, 1 = the real weight; logged as Curriculum/tree_difficulty)
 #   S2R_HANG_DISCOUNT                            tree: the learner's discount, also used by the task's shaping term
-#   S2R_HANG_RELEASED_INCOME                     tree: income per second for a threaded mug the hand has let go (0 = no such stage)
+#   S2R_HANG_DISCOVERY=1                        slow tree: pay for new progress and tip entry, practice outside the tip
+#   S2R_HANG_RELEASED_INCOME                     tree with discovery off: income per second while threaded and released
 #   S2R_HANG_HOME_INCOME                         tree: income per second for the arm at home while the mug hangs
 #   S2R_HANG_HOME_POTENTIAL                      tree: the return home's shaping potential at home (0 = no such term)
 #   S2R_HANG_BEYOND_LIMITS_COST                  tree: cost per second per rad^2 of an arm target past the command clip

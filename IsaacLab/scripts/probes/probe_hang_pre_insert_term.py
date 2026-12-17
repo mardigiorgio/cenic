@@ -18,8 +18,9 @@ Last, the staged value (``standard_hang.carry_insert_value``) with the mug place
 4. along the line from before the pre-insertion level's pose to the held depth's (the recorded insertion, not the
    term's branch axis) it must rise at every step, with no level stretch to park on;
 5. across that line it must fall as the handle loop leaves the branch axis, to less than the carry's most.
-6. With the hand then opened on the threaded, clamped mugs and the arm held still, the income of the stage terms
-   must never fall below what holding paid while the mug stays on the branch, and must rise once the mug hangs.
+6. With discovery enabled a mug seeded on the branch earns no insertion or success just for being released.
+   The original profile tests the income following release.
+7. From an unthreaded clamp, a scripted slow insertion followed by a release can earn a stable hang.
 
     ./isaaclab.sh -p scripts/probes/probe_hang_pre_insert_term.py --solver icf-adaptive physics=newton
 """
@@ -96,6 +97,7 @@ def main() -> int:
         for _ in range(10):
             env.step(act)
         params = u.reward_manager.get_term_cfg("carry_insert").params
+        params = params.get("parameters", params)
         staged = hang.hang_carry_insert(u, **params)
         sm = {lv: float(staged[level == lv].mean()) for lv in sorted(set(level.tolist()))}
         print("[pre-insert] 0. staged term by level:", {k: round(v, 3) for k, v in sm.items()}, flush=True)
@@ -110,7 +112,7 @@ def main() -> int:
         obj_p = obj.data.root_pos_w.torch - origins
         level = torch.tensor([st["level"] for st in starts], device=dev)[torch.cdist(obj_p, start_p).argmin(dim=1)]
         d0 = dist()
-        ok = p0
+        ok = True
         means = {}
         for lv in sorted(set(level.tolist())):
             means[lv] = float(d0[level == lv].mean())
@@ -122,6 +124,7 @@ def main() -> int:
         ok &= all(means[lv] > means[HANG_PRE_INSERT_LEVEL] + 0.005 for lv in means if lv != HANG_PRE_INSERT_LEVEL)
         ok &= means[5] > means[4] > means[HANG_PRE_INSERT_LEVEL]
         print(f"[pre-insert] 1. zero at its own level, growing away from it: {'PASS' if ok else 'FAIL'}", flush=True)
+        ok &= p0
 
         # 2. one rigid transform on tree and mug: a yaw about the tree's root, then a shift
         yaw, shift = 0.15, np.array([0.02, -0.015, 0.0])
@@ -215,6 +218,45 @@ def main() -> int:
             return std.object_held(u, "pad_object_contact", 0.01, "clamp") > 0.5
 
         sel = on_branch() & clamped()
+        if gate.get("require_entry"):
+            progress = rm.get_term_cfg("progress").func
+            eligible = sel.clone()
+            leaked = torch.zeros_like(sel)
+            act[:, g0:g1] = 1.0
+            for _ in range(60):
+                _, _, failed, timed_out, _ = env.step(act)
+                eligible &= ~failed & ~timed_out & on_branch()
+                leaked |= eligible & (progress.inserted | hung_term._succeeded | hung_term._holds)
+            released = eligible & ~clamped()
+            p6 = bool(released.any()) and not bool(leaked.any())
+            print(f"[pre-insert] 6. seeded releases on branch {int(released.sum())}, credited {int(leaked.sum())}")
+            # Positive control. Follow recorded arm positions from level 3 to level 0 using the
+            # normal action manager. Leave the gripper open for more than the full hold window.
+            states = {st["level"]: st for st in starts}
+            u.event_manager.get_term_cfg("reset_held_start").params["trajectory"] = [states[3]]
+            env.reset()
+            arm = am.get_term("arm_action")
+            targets = torch.tensor(
+                [[states[i]["pose"][joint] for joint in arm._joint_names] for i in (3, 2, 1, 0)], device=dev
+            )
+            alive = ~on_branch()
+            entered = torch.zeros_like(alive)
+            for step in range(190):
+                t = max(0.0, min(3.0, (step - 9) / 32))
+                i = min(2, int(t))
+                q = torch.lerp(targets[i], targets[i + 1], t - i)
+                act[:, :g0] = (q - arm._offset) / arm._scale
+                act[:, g0:g1] = -1.0 if step < 119 else 1.0
+                _, _, failed, timed_out, _ = env.step(act)
+                entered |= alive & progress.entered_now
+                alive &= ~failed & ~timed_out
+            stable = alive & hung_term._stable
+            p7 = bool(stable.any()) and not bool((stable & ~entered).any())
+            print(f"[pre-insert] 7. scripted entries {int(entered.sum())}/{n}, stable after release {int(stable.sum())}")
+            passed = ok and p2 and p3 and p4 and p5 and p6 and p7
+            print(f"[pre-insert] {'ALL PASS' if passed else 'FAILED'}", flush=True)
+            env.close()
+            return 0 if passed else 1
         before = rm._step_reward[:, cols].sum(dim=1).clone()
         low = torch.full((n,), float("inf"), device=dev)
         stayed = sel.clone()
