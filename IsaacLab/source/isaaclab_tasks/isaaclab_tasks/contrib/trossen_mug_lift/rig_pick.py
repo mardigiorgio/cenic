@@ -10,19 +10,25 @@ from isaaclab.managers import ManagerTermBase
 from isaaclab.utils.math import quat_apply, quat_apply_inverse
 
 from . import mdp
-from .trossen_mug_lift_env_cfg import MUG_RIM_HEIGHT
+from .trossen_mug_lift_env_cfg import MUG_RIM_HEIGHT, MUG_RIM_RADIUS
 
 MOUTH_INNER_RADIUS = 0.035
 LIFT_HEIGHT = 0.040
+# Half-diagonal of the 17.1 by 19.6 mm gripping face in stationary_ai.usd.
+PAD_REACH = 0.0131
 
 
 def enabled():
     return os.environ.get("S2R_RIG_PROFILE") == "slow" and os.environ.get("S2R_LIFT_RIM_GRASP", "1") == "1"
 
 
+def shared_gripper():
+    """Older slow checkpoints used independent simulated carriages."""
+    return enabled() and os.environ.get("S2R_LIFT_SHARED_GRIPPER", "1") == "1"
+
+
 class GripState(NamedTuple):
     distance: torch.Tensor
-    alignment: torch.Tensor
     straddling: torch.Tensor
     outside: torch.Tensor
     both_inside: torch.Tensor
@@ -49,27 +55,23 @@ def pad_positions(env):
 
 
 def grip_geometry(pads):
-    """Measure a one-wall pinch and a grasp across opposite sides in the moving mug frame."""
-    # The Inomata lip has an inner radius near 35 mm and an outer radius near 39 mm.
-    # The wall tapers below the rim. Aim the midpoint at it, 20 mm below the lip.
-    radii = torch.linalg.vector_norm(pads[..., :2], dim=-1)
+    """Distance to the mug envelope, pad depth and diagnostic grip types."""
     middle = pads.mean(dim=1)
     radial = torch.linalg.vector_norm(middle[:, :2], dim=1)
-    height = middle[:, 2] - (MUG_RIM_HEIGHT - 0.020)
-    distance = torch.sqrt((radial - 0.036).square() + height.square())
-    jaw = pads[:, 0] - pads[:, 1]
-    alignment = (middle[:, :2] * jaw[:, :2]).sum(dim=1).abs()
-    wall_alignment = alignment / (radial * torch.linalg.vector_norm(jaw, dim=1)).clamp_min(1e-8)
-    # A jaw across the diameter must approach the centre with room for both outer
-    # walls. Closing the jaws together inside the mouth should never improve its score.
-    opposed = (pads[:, 0, :2] * pads[:, 1, :2]).sum(dim=1) < -0.7 * radii.prod(dim=1)
-    exterior_distance = torch.sqrt(radial.square() + height.square() + (radii - 0.040).square().mean(dim=1))
-    horizontal = torch.linalg.vector_norm(jaw[:, :2], dim=1) / torch.linalg.vector_norm(jaw, dim=1).clamp_min(1e-8)
-    alignment = torch.where(exterior_distance < distance, horizontal, wall_alignment)
-    distance = torch.minimum(distance, exterior_distance)
+    # Inside the mug's footprint, reaching the lip is enough. Neither going
+    # deeper nor choosing a particular opening or side earns more reach.
+    horizontal = (radial - MUG_RIM_RADIUS).clamp_min(0)
+    vertical = (middle[:, 2] - MUG_RIM_HEIGHT).clamp_min(0) + (-middle[:, 2]).clamp_min(0)
+    distance = torch.hypot(horizontal, vertical)
+    radii = torch.linalg.vector_norm(pads[..., :2], dim=-1)
     depth = MUG_RIM_HEIGHT - pads[..., 2]
     both_inside = ((radii < MOUTH_INNER_RADIUS) & (depth > 0)).all(dim=1)
     seated = (depth.amin(dim=1) > 0.004) & (pads[..., 2].amin(dim=1) > 0.0)
+    # Log how PPO grips the mug. These labels do not enter the reward or success test.
+    jaw = pads[:, 0] - pads[:, 1]
+    alignment = (middle[:, :2] * jaw[:, :2]).sum(dim=1).abs()
+    wall_alignment = alignment / (radial * torch.linalg.vector_norm(jaw, dim=1)).clamp_min(1e-8)
+    opposed = (pads[:, 0, :2] * pads[:, 1, :2]).sum(dim=1) < -0.7 * radii.prod(dim=1)
     outside = seated & opposed & (radii.amin(dim=1) > 0.0365) & (radii.amax(dim=1) < 0.05)
     straddling = (
         (radii.amin(dim=1) < 0.0355)
@@ -78,32 +80,52 @@ def grip_geometry(pads):
         & (wall_alignment > 0.55)
         & (radial > 0.020)
     )
-    return distance, alignment, straddling, outside, both_inside
+    return distance, seated, straddling, outside, both_inside
 
 
-def grip_state(env):
-    distance, alignment, straddling, outside, both_inside = grip_geometry(pad_positions(env))
+def loaded_pads(env, pads):
+    """Both fingers must carry the load near their gripping faces."""
+    data = env.scene.sensors["pad_object_contact"].data
+    # Newton supplies a contact centroid per finger and mug collision shape.
+    # Unloaded shapes have no position. Combine the others by normal force.
+    weights = torch.linalg.vector_norm(data.force_matrix_w.torch, dim=-1, keepdim=True)
+    points = torch.where(weights > 0, data.contact_pos_w.torch, 0.0)
+    centres = (points * weights).sum(dim=2) / weights.sum(dim=2).clamp_min(1e-8)
+    mug = env.scene["object"].data
+    faces = mug.root_pos_w.torch[:, None] + quat_apply(mug.root_quat_w.torch[:, None].expand(-1, 2, -1), pads)
+    # The contact sensor may enumerate the two bodies in either order.
+    direct = torch.linalg.vector_norm(centres - faces, dim=-1)
+    reverse = torch.linalg.vector_norm(centres - faces.flip(1), dim=-1)
+    return (direct <= PAD_REACH).all(dim=1) | (reverse <= PAD_REACH).all(dim=1)
+
+
+def grip_state(env, pads=None):
+    if pads is None:
+        pads = pad_positions(env)
+    distance, seated, straddling, outside, both_inside = grip_geometry(pads)
     command = env.command_manager.get_term("object_pose")
     pressure = mdp.opposed_grasp(env, "pad_object_contact", *command.cfg.hold_force_range)
-    clamped = (straddling | outside) & mdp.clamp_grasp(env, threshold=0.01) & pressure
+    clamped = seated & ~both_inside & mdp.clamp_grasp(env, threshold=0.01) & pressure & loaded_pads(env, pads)
     mug = env.scene["object"].data
     rise = mug.root_pos_w.torch[:, 2] - (mug.default_root_state.torch[:, 2] + env.scene.env_origins[:, 2])
-    return GripState(distance, alignment, straddling, outside, both_inside, clamped, rise)
+    return GripState(distance, straddling, outside, both_inside, clamped, rise)
 
 
 class mug_pickup(ManagerTermBase):
-    """Reward incremental reach, straddle, grasp and carry with a sustained final delivery."""
+    """Reward net approach, grip and carry with a sustained final delivery."""
 
     def __init__(self, cfg, env):
         super().__init__(cfg, env)
-        self._best = torch.full((env.num_envs, 2), -1.0, device=env.device)
+        self._best_carry = torch.full((env.num_envs,), -1.0, device=env.device)
+        self._last_distance = torch.zeros_like(self._best_carry)
         self._count = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)
         self._stable = torch.zeros_like(self._count, dtype=torch.bool)
         self._ever = torch.zeros(env.num_envs, 7, dtype=torch.bool, device=env.device)
 
     def reset(self, env_ids=None):
         ids = slice(None) if env_ids is None else env_ids
-        self._best[ids] = -1
+        self._best_carry[ids] = -1
+        self._last_distance[ids] = 0
         self._ever[ids] = False
         self._count[ids] = 0
         self._stable[ids] = False
@@ -117,18 +139,20 @@ class mug_pickup(ManagerTermBase):
         self._count[:] = torch.where(delivered, self._count + 1, 0)
         self._stable[:] = self._count >= mdp.SUCCESS_HOLD_STEPS
 
-        # Keep the approach informative from home (~35 cm above the mug). Give extra
-        # credit near the wall for orienting the jaws across it. No income for parking.
-        reach = 15.0 * (1 - state.distance / 0.45).clamp(0, 1)
-        reach += 8.0 * (1 - torch.tanh(state.distance / 0.05)) * state.alignment
-        # Give a genuine clamp credit for each new millimetre before it clears
-        # the lift threshold. Dropping and re-grasping cannot earn it twice.
+        # An empty retreat gives back the progress earned on the way in.
+        # Once the mug is gripped, moving it away should never cost reach.
+        started = self._best_carry >= 0
+        current = mdp._finite(state.distance).clamp_max(0.45)
+        change = self._last_distance - current
+        change = torch.where(state.both_inside, change.clamp_max(0), change)
+        reach = 60.0 * torch.where(started & ~self._ever[:, 3], change, 0.0)
+        self._last_distance[:] = current
+
+        # Partial lifts count once. Dropping and re-grasping cannot pay twice.
         clearance = (state.rise / LIFT_HEIGHT).clamp(0, 1) * state.clamped
-        carry = 60.0 * (1 - distance / 0.35).clamp(0, 1) * clearance
-        scores = mdp._finite(torch.stack((reach.masked_fill(state.both_inside, 0), carry), dim=1))
-        started = self._best[:, 0] >= 0
-        improved = torch.where(started[:, None], (scores - self._best).clamp_min(0), 0.0)
-        self._best[:] = torch.maximum(self._best, scores)
+        carry = mdp._finite(60.0 * (1 - distance / 0.35).clamp(0, 1) * clearance)
+        improved = torch.where(started, (carry - self._best_carry).clamp_min(0), 0.0)
+        self._best_carry[:] = torch.maximum(self._best_carry, carry)
 
         milestones = torch.stack(
             (
@@ -156,6 +180,6 @@ class mug_pickup(ManagerTermBase):
             lift_outside_grasp=outside,
             lift_raised=lifted,
         )
-        bonus = 5.0 * new[:, 1] + 10.0 * new[:, 3] + 10.0 * new[:, 4]
-        progress = (improved.sum(dim=1) + bonus) / env.step_dt
+        bonus = 10.0 * new[:, 3] + 10.0 * new[:, 4]
+        progress = (reach + improved + bonus) / env.step_dt
         return torch.where(valid, progress + 24.0 * self._stable - 3.0 * state.both_inside, 0.0)

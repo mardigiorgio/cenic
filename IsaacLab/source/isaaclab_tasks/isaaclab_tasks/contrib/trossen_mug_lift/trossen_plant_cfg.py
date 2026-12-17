@@ -375,7 +375,19 @@ class TrossenMugLiftPlantEnvCfg(TrossenMugLiftEnvCfg):
             )
             self.commands.object_pose.class_type = mdp.RigDeliveryCommand
             self.curriculum.joint_speed_ramp = None
+            self.scene.pad_object_contact.track_contact_points = True
             self.rewards = RimPickRewardsCfg()
+            if rig_pick.shared_gripper():
+                self.curriculum.grow_approach.params["initial_bank_fraction"] = (
+                    self.events.reset_arm_grasp_bank.params["bank_fraction"]
+                )
+                self.actions.gripper_action.shared_gripper = True
+                # The offset changes with the reset. Let the PPO policy see the
+                # zero-action targets at every step, including during the descent.
+                self.observations.policy.arm_anchor = ObsTerm(func=std.arm_action_anchor)
+                self.observations.policy.grip_anchor = ObsTerm(
+                    func=std.arm_action_anchor, params={"action_name": "gripper_action"}
+                )
 
 
 @configclass
@@ -384,6 +396,7 @@ class TrossenMugLiftPlantEnvCfg_PLAY(TrossenMugLiftPlantEnvCfg):
 
     def __post_init__(self):
         super().__post_init__()
+        self.curriculum.grow_approach = None
         self.scene.num_envs = 50
         self.scene.env_spacing = 2.5
         self.events.reset_arm_grasp_bank.params["bank_fraction"] = 0.0

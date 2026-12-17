@@ -400,6 +400,7 @@ def main() -> int:
     worst = 0.0
     worst_target, latch_mismatch, latch_changes, latch_prev = 0.0, 0, 0, None
     worst_command = 0.0
+    worst_gripper = 0.0
     steps_done = 0
     with torch.inference_mode():
         for t in range(args_cli.steps):
@@ -448,6 +449,12 @@ def main() -> int:
                         target = torch.as_tensor(np.stack([o["arm_targets"] for o in outs]), device=u.device)
                         worst_command = max(worst_command, float((target - seen_goal["cmd"]).abs().max()))
                     worst_target = max(worst_target, float((rt_goal - seen_goal["arm"]).abs().max()))
+                if getattr(grip_action.cfg, "shared_gripper", False):
+                    rt_grip = torch.as_tensor(np.stack([o["gripper_targets"] for o in outs]), device=u.device)
+                    error = (rt_grip - grip_action._gripper_goal).abs().max()
+                    if not torch.isfinite(error):
+                        raise RuntimeError("Non-finite gripper target error")
+                    worst_gripper = max(worst_gripper, float(error))
                 if getattr(grip_action.cfg, "binary", False):
                     live = ~(dones > 0)
                     sim_closed = grip_action._closed.reshape(-1).bool()
@@ -486,6 +493,9 @@ def main() -> int:
             }
         )
         ok = ok and ok_target and ok_latch
+        if getattr(grip_action.cfg, "shared_gripper", False):
+            spec["contract_check"]["max_abs_gripper_target_error_m"] = worst_gripper
+            ok = ok and worst_gripper <= 1e-6
         if braked:
             print(f"[export] max post-limiter arm command error {worst_command:.2e} rad")
             spec["contract_check"]["max_abs_command_error_rad"] = worst_command

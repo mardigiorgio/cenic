@@ -598,18 +598,22 @@ def anneal_reverse_curriculum(
     start_step: int = 0,
     end_step: int = 240_000,
     event_name: str = "reset_arm_grasp_bank",
+    initial_bank_fraction: float | None = None,
 ):
     """Linearly grow the reverse curriculum's reach back toward home.
 
     Lowers the reset event's ``alpha_min`` from 1 to 0 between
     ``start_step`` and ``end_step`` env steps, then leaves it at 0 (bank
     starts sampled along the ENTIRE approach path). Step-scheduled: simple,
-    deterministic, and resumable.
+    deterministic, and resumable. If an initial fraction is supplied,
+    also phase out practice resets so the final phase starts from home.
     """
     step = int(env.common_step_counter)
     frac = min(max((step - start_step) / max(end_step - start_step, 1), 0.0), 1.0)
     term = env.event_manager.get_term_cfg(event_name)
     term.params["alpha_min"] = 1.0 - frac
+    if initial_bank_fraction is not None:
+        term.params["bank_fraction"] = initial_bank_fraction * (1.0 - frac)
     return torch.tensor(term.params["alpha_min"])
 
 

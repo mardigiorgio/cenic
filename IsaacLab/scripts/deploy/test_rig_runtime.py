@@ -91,6 +91,20 @@ class RuntimeTest(unittest.TestCase):
         runtime.reset()
         np.testing.assert_array_equal(runtime.step({}, self.pose, self.vel)["arm_targets"], first)
 
+    def test_continuous_gripper_matches_driver_average_after_clipping(self):
+        del self.spec["handover"]
+        profile = self.spec["command_profile"]
+        grip = profile["actions"]["gripper"]
+        del grip["binary"]
+        grip["scale"] = [0.01, 0.08]
+        # The raw actions are both -1. The negative second target clips to 0.
+        independent = self.runtime().step({}, self.pose, self.vel)
+        np.testing.assert_allclose(independent["gripper_targets"], [0.034, 0.0], atol=1e-7)
+        profile["shared_gripper"] = True
+        shared = self.runtime().step({}, self.pose, self.vel)
+        np.testing.assert_allclose(shared["gripper_targets"], [0.017, 0.017], atol=1e-7)
+        np.testing.assert_array_equal(shared["raw_action"], independent["raw_action"])
+
     def test_reject_wrong_caller_and_failed_export(self):
         with self.assertRaises(ValueError):
             self.runtime(profiled=False)

@@ -44,6 +44,8 @@ def motion_contract(cfg):
         "arm_clip": arm.clip,
         "gripper_scale": grip.scale,
         "gripper_clip": grip.clip,
+        # Omit the field on historical profiles, which used independent targets.
+        **({"shared_gripper": True} if getattr(grip, "shared_gripper", False) else {}),
         "gripper_positions": [grip.binary_close, grip.binary_open] if grip.binary else None,
         "binary_gripper": grip.binary,
         "gripper_latch": [grip.binary_latch_close, grip.binary_latch] if grip.binary else None,
@@ -59,7 +61,12 @@ def check_training_motion(cfg, checkpoint):
         return
     if not path.is_file():
         raise ValueError(f"No slow training profile at {path}. Use a teacher trained from scratch with the rig launcher.")
-    if json.loads(path.read_text()) != json.loads(json.dumps(motion_contract(cfg))):
+    saved = json.loads(path.read_text())
+    current = json.loads(json.dumps(motion_contract(cfg)))
+    if saved.get("shared_gripper", False) != current.get("shared_gripper", False):
+        setting = int(saved.get("shared_gripper", False))
+        raise ValueError(f"Gripper mapping differs from {path}. For a slow lift use S2R_LIFT_SHARED_GRIPPER={setting}.")
+    if saved != current:
         raise ValueError(f"Command profile differs from the training run in {path}")
 
 

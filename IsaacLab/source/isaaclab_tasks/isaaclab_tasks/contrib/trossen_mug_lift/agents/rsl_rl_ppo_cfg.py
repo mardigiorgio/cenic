@@ -65,7 +65,7 @@ class TrossenMugLiftPPORunnerCfg(RslRlOnPolicyRunnerCfg):
 
 @configclass
 class TrossenMugLiftPlantPPORunnerCfg(TrossenMugLiftPPORunnerCfg):
-    """Give the slow reach and lift a longer return horizon without changing the actor."""
+    """Give the slow lift a longer return horizon and bound exploration for the shared gripper."""
 
     def __post_init__(self):
         super().__post_init__()
@@ -74,6 +74,11 @@ class TrossenMugLiftPlantPPORunnerCfg(TrossenMugLiftPPORunnerCfg):
         if rig_pick.enabled():
             self.algorithm.gamma = 0.99
             self.algorithm.entropy_coef = 0.0
+        if rig_pick.shared_gripper():
+            self.actor.distribution_cfg.class_name = (
+                "isaaclab_tasks.contrib.trossen_mug_lift.bounded_noise:BoundedGaussianDistribution"
+            )
+            self.actor.distribution_cfg.std_range = (0.025, 0.5)
 
 
 from isaaclab_rl.rsl_rl import RslRlDistillationAlgorithmCfg, RslRlDistillationRunnerCfg  # noqa: E402

@@ -10,6 +10,7 @@
 # Options (env vars): TASK=slide|lift|board|tree|tree-outcome  CKPT=<checkpoint>  SOLVER=icf  NUM_ENVS=256
 #   OUT_DIR=../runlogs/rig_standard/eval   results as <run>_<checkpoint>_{pregrasp,home}.json beside their logs
 #   STARTS="pregrasp policy_home"          board PPO from either reset pose. Explicit home includes the rig approach.
+#   STARTS="home pregrasp"                 lift PPO, separate home and open practice trials
 #                                          The tree's are start (the task's own), handover, home.
 #   STUDENT=1                              the checkpoint is a rig student (trossen_rig_student.sh), in its distillation task;
 #                                          with POLICY=teacher a teacher's checkpoint acts from the teacher tower there
@@ -84,6 +85,7 @@ TREE_HANDOVER="0.042 1.9561 1.6759 -0.8648 0.0 -0.043"
 for START in $STARTS; do
   case "$TASK-$START" in
     slide-home|lift-home) PROBE=probe_rig_mug_home.py; ARGS=() ;;
+    lift-pregrasp) PROBE=probe_rig_mug_home.py; ARGS=(--pregrasp) ;;
     tree-start) PROBE=probe_hang_policy.py; ARGS=(--tree_mass end) ;;
     tree-handover) PROBE=probe_hang_policy.py; ARGS=(--tree_mass end --approach_alpha 0.0) ;;
     tree-home) PROBE=probe_hang_policy.py; ARGS=(--tree_mass end --handover_s 5.0 --approach_q $TREE_HOVER $TREE_HANDOVER $TREE_HANDOVER --approach_s 3.0 1.5 0.5 1.0 --fresh_handover) ;;
@@ -108,8 +110,10 @@ if task in ("slide", "lift"):
     if task == "slide":
         print(f"   settled on target {r['ever_placed']} at some point, {r['placed_at_end']} at the end")
     elif "ever_both_inside" in r:
+        print(f"   start {r['start']}, noisy actions {r['stochastic']}")
+        print(f"   withdrew before grasp {r['withdrew_before_grasp']}, clamped {r['ever_clamped']}, both grip labels {r['both_grasp_types']}")
         print(f"   both inside {r['ever_both_inside']}, one-wall grasps {r['ever_wall_grasp']}, outside grasps {r['ever_outside_grasp']}, lifted {r['ever_lifted']}")
-        print(f"   median closest distance to a grasp [m] {r['closest_grasp_median_m']}")
+        print(f"   median closest distance to mug [m] {r['closest_grasp_median_m']}")
         print(f"   median final tilt of successes [deg] {r['held_tilt_median_deg']}")
     print(f"   ended early {r['ended_early']} of {r['worlds']}")
 elif task == "tree":

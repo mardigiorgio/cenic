@@ -90,6 +90,7 @@ class VisionStudentRuntime:
         with open(os.path.join(export_dir, "spec.json")) as f:
             self.spec = json.load(f)
         profile = self.spec.get("command_profile")
+        self._shared_gripper = bool(profile and profile.get("shared_gripper"))
         self._profile = None
         if (profile is not None) != profiled or (profiled and not profile):
             raise ValueError("Bundle and caller disagree on command shaping. A profiled runtime supplies final arm setpoints.")
@@ -306,6 +307,8 @@ class VisionStudentRuntime:
             else:
                 target = raw[a["slice"]] * a["scale"] + a["offset"]
                 target = torch.maximum(torch.minimum(target, a["clip"][:, 1]), a["clip"][:, 0])
+            if name == "gripper" and self._shared_gripper:
+                target = target.mean().expand_as(target).clone()
             out[f"{name}_targets"] = target.cpu().numpy()
             out[f"{name}_joint_names"] = a["names"]
         if self._profile is not None:

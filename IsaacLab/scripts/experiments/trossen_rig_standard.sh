@@ -19,6 +19,7 @@
 #   S2R_CMD_VEL_CAP=0.5 S2R_CMD_ACC_CAP=1.0   six arm joints, discrete braking, 30 Hz
 #   S2R_RIG_PROFILE=legacy                     old checkpoint replay only
 #   S2R_LIFT_RIM_GRASP=1                       slow plant lift, use pad geometry and score home separately
+#   S2R_LIFT_SHARED_GRIPPER=1                  match the single driver command on the slow lift
 #   S2R_GRIP_BINARY=1                            latched open/close gripper on board and tree
 #   S2R_TREE_DIFFICULTY                          tree, resumed runs: where the tree-weight curriculum stood (0 = the
 #                                                heavy start, 1 = the real weight; logged as Curriculum/tree_difficulty)
@@ -86,7 +87,12 @@ source scripts/experiments/trossen_rig_profile.sh
 TASK=${TASK:?TASK=slide, lift, board, tree or tree-outcome}
 case "$TASK" in
   slide) TASK_ID=IsaacContrib-Slide-Mug-Trossen-Std-v0; DEFAULT_ITERS=1500 ;;
-  lift) TASK_ID=IsaacContrib-Lift-Mug-Trossen-Plant-v0; DEFAULT_ITERS=1000 ;;
+  lift)
+    TASK_ID=IsaacContrib-Lift-Mug-Trossen-Plant-v0
+    DEFAULT_ITERS=1000
+    if [[ "$S2R_RIG_PROFILE" = slow && "$S2R_LIFT_RIM_GRASP" = 1 && "$S2R_LIFT_SHARED_GRIPPER" = 1 ]]; then
+      export RSL_STD_CEILING_SCHEDULE="${RSL_STD_CEILING_SCHEDULE:-0.5@350,0.14@700,0.04@900}"
+    fi ;;
   board) TASK_ID=IsaacContrib-BoardPick-Trossen-v0; DEFAULT_ITERS=1500 ;;
   tree) TASK_ID=IsaacContrib-MugHang-Trossen-Std-v0; DEFAULT_ITERS=3000 ;;
   tree-outcome)

@@ -6,8 +6,9 @@
 """Score one simulated mug slide or lift from home per world. A reset always ends that world's trial.
 
 For the final 30 ticks the mug must remain within 5 cm. A slide also requires a quiet, upright mug
-on the table and the arm back at home. A slow lift requires an actual pinch on a wall or a grasp
-across the outside of the cup. Both gripping faces inside the mouth cannot count.
+on the table and the arm back at home. A slow lift requires a physical clamp below the lip.
+The grip style is logged separately. The teacher can also be checked
+from the practice reset with --pregrasp or with exploration enabled using --stochastic.
 With --runtime_bundle the exported student drives the simulation from joint readings alone.
 """
 
@@ -32,6 +33,8 @@ parser.add_argument("--task", choices=TASKS, required=True)
 parser.add_argument("--checkpoint", required=True)
 parser.add_argument("--policy", choices=("own", "teacher"), default="own")
 parser.add_argument("--runtime_bundle")
+parser.add_argument("--pregrasp", action="store_true", help="Lift teacher from its open practice pose.")
+parser.add_argument("--stochastic", action="store_true", help="Sample lift PPO actions for diagnosis only.")
 placement = parser.add_mutually_exclusive_group()
 placement.add_argument("--placement_scale", type=float)
 placement.add_argument("--mug_xy_m", type=float, help="Draw the mug's x and y independently within ±this many metres")
@@ -53,6 +56,8 @@ if not any(arg.startswith("physics=") for arg in sys.argv[1:]):
     sys.argv.append("physics=newton")
 args_cli, hydra_args = setup_preset_cli(parser)
 sys.argv = [sys.argv[0]] + hydra_args
+if (args_cli.pregrasp or args_cli.stochastic) and args_cli.task != "IsaacContrib-Lift-Mug-Trossen-Plant-Play-v0":
+    parser.error("--pregrasp and --stochastic are for the lift PPO teacher only")
 
 
 def load_runtimes(bundle, braked, n):
@@ -135,11 +140,14 @@ def evaluate(env, agent_cfg, braked):
     if pickup:
         events = {k: torch.zeros_like(alive) for k in ("both_inside", "wall_grasp", "outside_grasp", "lifted")}
         closest = torch.full((n,), torch.inf, device=u.device)
+        lowest = torch.full_like(closest, torch.inf)
+        withdrew = torch.zeros_like(alive)
+        ever_clamped = torch.zeros_like(alive)
     obs = env_w.get_observations()
     audit = MotionAudit(u)
     with torch.inference_mode():
         for step in range(horizon):
-            action = policy(obs)
+            action = policy(obs, stochastic_output=True) if args_cli.stochastic else policy(obs)
             targets = None
             if runtimes is not None:
                 jp = robot.data.joint_pos.torch[:, joint_ids].cpu().numpy()
@@ -163,7 +171,13 @@ def evaluate(env, agent_cfg, braked):
             if slide:
                 ever_placed |= alive & delivery._ever_placed
             elif pickup:
-                grip = rig_pick.grip_state(u)
+                pads = rig_pick.pad_positions(u)
+                grip = rig_pick.grip_state(u, pads=pads)
+                # An empty approach that reverses by 3 cm after reaching the last 8 cm above the rim.
+                height = pads[:, :, 2].mean(dim=1) - rig_pick.MUG_RIM_HEIGHT
+                lowest = torch.minimum(lowest, height)
+                ever_clamped |= alive & grip.clamped
+                withdrew |= alive & ~ever_clamped & (lowest < 0.08) & (height > lowest + 0.03)
                 closest = torch.where(alive, torch.minimum(closest, grip.distance), closest)
                 events["both_inside"] |= alive & grip.both_inside
                 events["wall_grasp"] |= alive & grip.clamped & grip.straddling
@@ -189,6 +203,13 @@ def evaluate(env, agent_cfg, braked):
     if delivery is not None and not torch.equal(success, alive & delivery._stable):
         raise RuntimeError("Training and independent final-hold evaluation disagree")
     if pickup:
+        report.update(
+            start="pregrasp" if args_cli.pregrasp else "home",
+            stochastic=args_cli.stochastic,
+            ever_clamped=int(ever_clamped.sum()),
+            withdrew_before_grasp=int(withdrew.sum()),
+            both_grasp_types=int((events["wall_grasp"] & events["outside_grasp"]).sum()),
+        )
         report.update({f"ever_{key}": int(flag.sum()) for key, flag in events.items()})
         finite = closest[torch.isfinite(closest)]
         report["closest_grasp_median_m"] = float(finite.median()) if finite.numel() else None
@@ -234,6 +255,9 @@ def main():
         if getattr(env_cfg.observations, "student", None) is not None:
             env_cfg.observations.student.enable_corruption = False
         for name in ("randomize_arm_start", "reset_arm_grasp_bank", "reset_arm_clamp_bank", "reset_held_start"):
+            if name == "reset_arm_grasp_bank" and args_cli.pregrasp:
+                env_cfg.events.reset_arm_grasp_bank.params.update(bank_fraction=1.0, alpha_min=1.0, alpha_max=1.0)
+                continue
             if getattr(env_cfg.events, name, None) is not None:
                 setattr(env_cfg.events, name, None)
         braked = getattr(env_cfg.actions.arm_action, "cmd_brake", False)

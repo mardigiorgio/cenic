@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: BSD-3-Clause
 """CPU regression checks for the slow lift, board and slide metrics and rewards."""
 
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace as State
 from unittest.mock import patch
 
@@ -15,6 +17,7 @@ from isaaclab_tasks.contrib.trossen_mug_lift import standard_rewards as rewards
 from isaaclab_tasks.contrib.trossen_mug_slide import mdp as slide
 from isaaclab_tasks.contrib.trossen_plate_rack import mdp as board
 from isaaclab_tasks.contrib.trossen_plate_rack.trossen_plate_rack_env_cfg import BOARD_SIZE
+from isaaclab_tasks.utils.rig_motion import check_training_motion, motion_contract, record_training_motion
 
 
 class Scene(dict):
@@ -82,20 +85,56 @@ class DeliveryTest(unittest.TestCase):
         env.scene["object"].data.default_root_state = State(torch=torch.zeros_like(self.xyz))
         self.xyz[:, 2] = 0.05
         self.cmd.cfg = State(hold_force_range=(0.01, 400))
-        active = torch.ones(4, dtype=torch.bool)
-        with (
-            patch.object(rig_pick, "pad_positions", return_value=pads),
-            patch.object(lift, "clamp_grasp", return_value=active),
-            patch.object(lift, "opposed_grasp", return_value=active.clone()),
-        ):
-            state = rig_pick.grip_state(env)
-            self.assertEqual(state.straddling.tolist(), [True, False, False, False])
-            self.assertEqual(state.outside.tolist(), [False, True, False, False])
-            self.assertEqual(state.both_inside.tolist(), [False, False, True, False])
-            self.assertEqual(state.lifted.tolist(), [True, True, False, False])
-            active[0] = False  # Contacts with the wrong force directions.
-            pads[1, :, 2] = 0.101  # Above the rim.
-            self.assertFalse(rig_pick.grip_state(env).clamped.any())
+        # Evaluate actual contact directions. Both pads pushing the same side
+        # have nonzero contact magnitudes but cannot produce a clamp.
+        env._clamp_pad_ids = [0, 1]
+        env.scene["robot"].data.body_pos_w = State(torch=pads)
+        left = torch.nn.functional.normalize(pads[:, 0] - pads[:, 1], dim=1)
+        right = -left
+        right[3] = left[3]
+        env.scene.sensors = {
+            name: State(data=State(force_matrix_w=State(torch=force.unsqueeze(2))))
+            for name, force in (
+                ("pad_left_contact", left[:, None]),
+                ("pad_right_contact", right[:, None]),
+                ("pad_object_contact", torch.stack((left, right), dim=1)),
+            )
+        }
+        contact = env.scene.sensors["pad_object_contact"].data
+        points = (pads + self.xyz[:, None]).unsqueeze(2)
+        contact.contact_pos_w = State(torch=points)
+        state = rig_pick.grip_state(env, pads)
+        self.assertEqual(state.straddling.tolist(), [True, False, False, False])
+        self.assertEqual(state.outside.tolist(), [False, True, False, False])
+        self.assertEqual(state.both_inside.tolist(), [False, False, True, False])
+        self.assertEqual(state.lifted.tolist(), [True, True, False, False])
+        contact.contact_pos_w.torch = points.flip(1)
+        self.assertTrue(rig_pick.grip_state(env, pads).lifted[:2].all())
+        # A finger shank can carry the mug 35 mm behind the intended pad.
+        contact.contact_pos_w.torch[:2, 0, 0, 2] += 0.035
+        self.assertFalse(rig_pick.grip_state(env, pads).clamped.any())
+        contact.contact_pos_w.torch = points
+        left[0].neg_()  # Wrong force direction.
+        pads[1, :, 2] = 0.101  # Above the rim.
+        self.assertFalse(rig_pick.grip_state(env, pads).clamped.any())
+
+    def test_pad_pressure_uses_force_weights_and_ignores_unloaded_shapes(self):
+        pads = torch.tensor([[[-0.038, 0.0, 0.065], [0.038, 0.0, 0.065]]]).repeat(4, 1, 1)
+        points = (pads + self.xyz[:, None]).unsqueeze(2).repeat(1, 1, 3, 1)
+        points[:, :, 1, 2] += 0.035
+        points[:, :, 2] = torch.nan
+        forces = torch.zeros_like(points)
+        forces[:, :, 0, 1] = 10.0
+        forces[:, :, 1, 1] = 1.0
+        forces[1, 0, 1, 1] = 20.0
+        forces[2, 1, 1, 1] = 20.0
+        points[3, 0, 0] = torch.nan  # Missing position on a loaded shape.
+        self.env.scene.sensors = {
+            "pad_object_contact": State(
+                data=State(force_matrix_w=State(torch=forces), contact_pos_w=State(torch=points))
+            )
+        }
+        self.assertEqual(rig_pick.loaded_pads(self.env, pads).tolist(), [True, False, False, False])
 
     def test_mug_partial_lift_requires_grip_and_pays_each_height_once(self):
         self.cmd._compute_error = lambda: (torch.full((4,), 0.22), torch.zeros(4))
@@ -103,7 +142,7 @@ class DeliveryTest(unittest.TestCase):
         term = rig_pick.mug_pickup(State(), self.env)
         valid = torch.tensor([True, False, True, True])
         rise = torch.zeros(4)
-        state = rig_pick.GripState(torch.zeros(4), torch.ones(4), valid, torch.zeros_like(valid), ~valid, valid, rise)
+        state = rig_pick.GripState(torch.zeros(4), valid, torch.zeros_like(valid), ~valid, valid, rise)
         with patch.object(rig_pick, "grip_state", return_value=state):
             term(self.env)
             rise[:] = 0.01
@@ -116,6 +155,145 @@ class DeliveryTest(unittest.TestCase):
             rise[:] = 0.01
             self.assertEqual(term(self.env)[0], 0)
 
+    def test_reach_is_indifferent_to_grip_style_and_opening(self):
+        # At the same height above the mug, jaw opening and offset should not matter.
+        pads = torch.tensor(
+            [
+                [[-0.011, -0.053, 0.11], [-0.011, -0.011, 0.11]],
+                [[0, -0.040, 0.11], [0, 0.040, 0.11]],
+                [[-0.011, -0.036, 0.11], [-0.011, -0.028, 0.11]],
+                [[-0.011, -0.076, 0.11], [-0.011, 0.012, 0.11]],
+            ]
+        )
+        distance, *_ = rig_pick.grip_geometry(pads)
+        torch.testing.assert_close(distance, torch.full_like(distance, 0.11 - rig_pick.MUG_RIM_HEIGHT))
+        pads[..., 2] = rig_pick.MUG_RIM_HEIGHT
+        self.assertFalse(rig_pick.grip_geometry(pads)[0].any())
+        pads[..., 2] -= 0.02
+        self.assertFalse(rig_pick.grip_geometry(pads)[0].any())
+
+    def test_grip_labels_never_change_reward_or_success(self):
+        self.cmd._compute_error = lambda: (torch.zeros(4), torch.zeros(4))
+        self.cmd._compute_success = lambda d, tilt: d < 0.05
+        term = rig_pick.mug_pickup(State(), self.env)
+        wall = torch.zeros(4, dtype=torch.bool)
+        outside = torch.zeros_like(wall)
+        clamped = torch.zeros(4, dtype=torch.bool)
+        state = rig_pick.GripState(torch.zeros(4), wall, outside, torch.zeros_like(wall), clamped, torch.ones(4))
+        with patch.object(rig_pick, "grip_state", return_value=state):
+            term(self.env)
+            wall[0] = True
+            outside[1] = True
+            self.assertFalse(term(self.env).any())  # Geometry without pressure.
+            clamped[:] = True
+            for _ in range(lift.SUCCESS_HOLD_STEPS):
+                reward = term(self.env)
+                torch.testing.assert_close(reward, reward[0].expand_as(reward))
+            self.assertEqual(reward[0], 24)
+            logs = self.finish()
+            self.assertEqual(logs["Metrics/success_rate"], 1.0)
+            self.assertEqual(logs["Metrics/lift_outside_grasp"], 0.25)
+            self.assertEqual(logs["Metrics/lift_wall_grasp"], 0.25)
+
+    def test_practice_fades_to_home_without_affecting_other_reset_schedules(self):
+        bank = State(params={"bank_fraction": 0.5})
+        self.env.event_manager = State(get_term_cfg=lambda name: bank)
+        for step, expected in ((0, 0.5), (100, 0.5), (400, 0.25), (700, 0.0), (800, 0.0)):
+            self.env.common_step_counter = step
+            lift.anneal_reverse_curriculum(self.env, None, 100, 700, initial_bank_fraction=0.5)
+            self.assertEqual(bank.params["bank_fraction"], expected)
+        bank.params["bank_fraction"] = 0.3
+        lift.anneal_reverse_curriculum(self.env, None, 100, 700)
+        self.assertEqual(bank.params["bank_fraction"], 0.3)
+
+    def test_empty_retreat_costs_progress_until_the_first_pinch(self):
+        self.cmd._compute_error = lambda: (torch.full((4,), 0.22), torch.zeros(4))
+        self.cmd._compute_success = lambda d, tilt: d < 0.05
+        term = rig_pick.mug_pickup(State(), self.env)
+        empty = torch.zeros(4, dtype=torch.bool)
+        distance = torch.full((4,), 0.30)
+        clamped = empty.clone()
+        inside = empty.clone()
+        state = rig_pick.GripState(distance, empty, empty, inside, clamped, torch.zeros(4))
+        with patch.object(rig_pick, "grip_state", return_value=state):
+            self.assertEqual(term(self.env).sum(), 0)
+            distance[:] = 0.13
+            self.assertTrue((term(self.env) > 0).all())
+            distance[:] = 0.20
+            back = term(self.env)
+            self.assertTrue((back < 0).all())
+            distance[:] = 0.13
+            torch.testing.assert_close(term(self.env), -back)
+            clamped[0] = True
+            term(self.env)
+            distance[:] = 0.20
+            term.reset(torch.tensor([1]))
+            after = term(self.env)
+            self.assertEqual(after[0], 0)
+            self.assertEqual(after[1], 0)
+            self.assertLess(after[2], 0)
+            distance[:] = 0.0
+            inside[2] = True
+            approach = term(self.env)
+            self.assertLess(approach[2], 0)
+            self.assertGreater(approach[3], 0)
+
+    def test_shared_gripper_averages_clipped_targets_before_firmware(self):
+        term = object.__new__(slide.FirmwareJointPositionAction)
+        term.cfg = State(
+            shared_gripper=True,
+            binary=False,
+            relative_step=0.0,
+            cmd_vel_cap=0.0,
+            plan_from_measured=False,
+            clip={".*": (0, 0.044)},
+        )
+        term._raw_actions = torch.zeros(2, 2)
+        term._scale, term._offset = 0.05, 0.044
+        term._clip = torch.tensor([0.0, 0.044]).expand(2, 2, 2)
+        term._target = torch.full((2, 2), 0.044)
+        term._planned, term._target_prev = term._target.clone(), term._target.clone()
+        term._vel, term._vel_prev = torch.zeros(2, 2), None
+        term._beta, term._period, term._substep = 1 / 3, 1 / 30, 0
+        actions = torch.tensor([[0.45, -0.8], [-1.5, -1.4]])
+        term.process_actions(actions)
+        torch.testing.assert_close(term._raw_actions, actions)
+        torch.testing.assert_close(term._gripper_goal, torch.tensor([[0.024], [0.0]]))
+        torch.testing.assert_close(term._target, 0.044 + (term._gripper_goal.expand(2, 2) - 0.044) / 3)
+
+    def test_shared_gripper_profile_preserves_old_runs_and_detects_a_mismatch(self):
+        common = dict(goal_time_periods=(3, 3), plan_from_measured=False, relative_step=0.0)
+        arm = State(
+            cmd_brake=True,
+            cmd_vel_cap=0.5,
+            cmd_acc_cap=1.0,
+            cmd_lead=0.3,
+            cmd_zone_body=None,
+            scale=0.1,
+            clip={},
+            **common,
+        )
+        grip = State(scale=0.05, clip={".*": (0.0, 0.044)}, delay_velocity=True, binary=False, **common)
+        cfg = State(
+            sim=State(dt=1 / 450),
+            decimation=15,
+            terminations=State(command_fault=True),
+            actions=State(arm_action=arm, gripper_action=grip),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            checkpoint = Path(directory) / "model.pt"
+            self.assertNotIn("shared_gripper", motion_contract(cfg))
+            record_training_motion(cfg, directory)
+            check_training_motion(cfg, checkpoint)
+            grip.shared_gripper = True
+            with self.assertRaisesRegex(ValueError, "S2R_LIFT_SHARED_GRIPPER=0"):
+                check_training_motion(cfg, checkpoint)
+            record_training_motion(cfg, directory)
+            check_training_motion(cfg, checkpoint)
+            grip.shared_gripper = False
+            with self.assertRaisesRegex(ValueError, "S2R_LIFT_SHARED_GRIPPER=1"):
+                check_training_motion(cfg, checkpoint)
+
     def test_mug_final_hold_excludes_practice_and_cannot_pay_for_inside_contacts(self):
         env = self.env
         env._held_started = torch.tensor([False, False, False, True])
@@ -123,9 +301,7 @@ class DeliveryTest(unittest.TestCase):
         self.cmd._compute_success = lambda d, tilt: d < 0.05
         term = rig_pick.mug_pickup(State(), env)
         valid = torch.tensor([True, True, False, True])
-        state = rig_pick.GripState(
-            torch.zeros(4), torch.ones(4), valid, torch.zeros_like(valid), ~valid, valid, torch.ones(4)
-        )
+        state = rig_pick.GripState(torch.zeros(4), valid, torch.zeros_like(valid), ~valid, valid, torch.ones(4))
         with patch.object(rig_pick, "grip_state", return_value=state):
             for _ in range(29):
                 reward = term(env)

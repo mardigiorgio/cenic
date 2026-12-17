@@ -71,7 +71,9 @@ predate these settings. A slow checkpoint cannot be exported through that path.
 
 The state students use a five-step history. Slide, board and tree students also read the
 arm action anchor. The deployed policy has no measured velocity input. The lift
-uses the continuous gripper from the plant task. Slide holds the gripper open.
+uses the continuous gripper from the plant task. Its two carriage targets
+are individually clipped to 0–44 mm and averaged into the single driver command
+before firmware interpolation. Slide holds the gripper open.
 Board and tree use the existing latched gripper.
 
 ## 3. Training and checking one task
@@ -108,7 +110,7 @@ lead, runtime disagreement and sampled simulated joint velocities separately.
 | Task | Policy time | Extra handover from home | Final condition |
 |---|---:|---:|---|
 | Slide | 12 s | 0 s | Mug upright, quiet and within 5 cm of goal, arm quiet at home |
-| Lift | 10 s | 0 s | Mug raised over 4 cm, held on the wall or across the outside and within 5 cm of goal |
+| Lift | 10 s | 0 s | Mug raised over 4 cm, clamped and within 5 cm of goal |
 | Mug tree | 20 s | 5 s | Mug hanging at rest, hand released and arm at home |
 | Cutting board | 18 s | 0 s for `policy_home`, 5 s for `home` | Both pads gripping the board fully, pinch point within 5 cm |
 
@@ -180,32 +182,53 @@ independent verification on the rig. These software checks are not a safety syst
 ### Reading mug lift results
 
 `TASK=lift` trains the plant task with a continuous gripper. PPO supplies all
-arm and gripper actions. Half the resets start from home. The other half begin
-at an open pre-grasp lowered 4 cm, then spread along the approach toward home
-between iterations 100 and 700. The practice reset no longer changes the
-gripper's zero-action target to force closure. Set `S2R_LIFT_RIM_GRASP=0` to
-reproduce the previous slow lift recipe.
+arm and gripper actions. Initially half the resets start from home and half
+from an open pre-grasp. Between iterations 100 and 700, practice starts
+spread back toward home and their fraction falls linearly to zero. The
+remaining training episodes all start from home. The teacher observes the
+arm and gripper targets that correspond to zero action for each reset.
 
-The reward measures progress toward the wall or opposite exterior faces at
-the centres of the gripping pads. A grip requires opposing contact forces
-with both pads seated below the rim. Two pads inside the mouth incur a penalty.
+Approaching the mug earns progress until the first grip. Pulling away empty
+gives back that progress. The reward uses the distance from the pad midpoint
+to the mug's bounding cylinder. It gives no preference to a side, jaw opening
+or grasp type. Both pad centres must sit at least 4 mm below the rim and
+experience opposing forces. The centre of pressure on each finger must
+be within 13.1 mm of its pad centre, the half-diagonal of the face.
+Two pads inside the mouth incur a penalty.
 New lifting progress earns partial credit below 4 cm while the grip is valid.
 The delivery reward starts after 30 consecutive qualifying steps and stops if
 the grip or goal is lost. The position target has no tilt requirement.
 
+The standard launcher sets the ceiling on PPO's action standard deviation to
+0.5 through iteration 350, then lowers it to 0.14 by 700 and 0.04 by 900.
+Override `RSL_STD_CEILING_SCHEDULE` for shorter training runs. Use a fresh
+teacher for this change. To evaluate older teacher checkpoints with independent
+carriage commands and their original observations, set `S2R_LIFT_SHARED_GRIPPER=0`.
+The physical grip check still applies. For the original
+slow lift before pad-based scoring, set `S2R_LIFT_RIM_GRASP=0`.
+
 - `Metrics/success_rate` uses the final second of home episodes.
   `Metrics/practice_success_rate` reports the other starts independently.
 - `lift_near_rim`, `lift_seated`, `lift_grasped` and `lift_raised` report stages
-  reached at least once. Compare `lift_wall_grasp` and `lift_outside_grasp`
-  with `lift_both_inside` to distinguish a real pickup from entering the cup.
-- In evaluation, check `success_at_end`, `ever_both_inside` and
-  `held_tilt_median_deg` together. The teacher sees simulated object pose and
+  reached at least once. The `lift_wall_grasp` and `lift_outside_grasp` flags
+  describe common grip styles. A valid clamp can fall outside both labels.
+- Use `success_at_end` for evaluation. Compare `ever_clamped` with
+  `ever_lifted` to see whether the grasp held during liftoff.
+  `ever_both_inside` detects entry into the cup and `both_grasp_types`
+  counts trials where both common grip styles were detected.
+  `withdrew_before_grasp` counts trials where the pad midpoint came within
+  8 cm above the rim and rose at least 3 cm before the first clamp.
+  Check `held_tilt_median_deg` as well. The teacher sees simulated object pose and
   contact. Test the deployable student independently from home.
 
-Use this placement test with a teacher checkpoint in `CKPT`. It shifts the mug
-independently by up to 5 mm along each horizontal axis.
+Compare both starting poses using the PPO mean action first. Use the noisy
+replay to diagnose reliance on exploration. The last command shifts the mug
+by up to 5 mm along each horizontal axis.
 
 ```bash
+TASK=lift STARTS="home pregrasp" CKPT="$CKPT" scripts/experiments/trossen_rig_standard_eval.sh
+TASK=lift STARTS=home CKPT="$CKPT" PROBE_ARGS=--stochastic TAG_SUFFIX=_noisy \
+  scripts/experiments/trossen_rig_standard_eval.sh
 TASK=lift STARTS=home CKPT="$CKPT" PROBE_ARGS="--mug_xy_m 0.005" TAG_SUFFIX=_5mm \
   scripts/experiments/trossen_rig_standard_eval.sh
 ```

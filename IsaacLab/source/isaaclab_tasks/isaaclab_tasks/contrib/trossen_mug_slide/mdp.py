@@ -885,6 +885,9 @@ class FirmwareJointPositionAction(JointPositionAction):
         self._q_last = torch.zeros(n, d, device=dev)  # the joints' positions at the last command
         self._cmd_move = torch.zeros(n, d, device=dev)  # the command's own move over the last period
         self._cmd_fault = torch.zeros(n, dtype=torch.bool, device=dev)
+        if cfg.shared_gripper and (d != 2 or cfg.binary or cfg.relative_step or cfg.cmd_vel_cap):
+            raise ValueError("A shared gripper requires two absolute continuous carriage targets")
+        self._gripper_goal = None
         # Read-only feedback for the slow rig reward. The command law is unchanged.
         self._peak_speed = torch.zeros_like(self._vel) if cfg.cmd_brake else None
         if cfg.cmd_brake:
@@ -917,6 +920,11 @@ class FirmwareJointPositionAction(JointPositionAction):
     def process_actions(self, actions: torch.Tensor):
         super().process_actions(actions)
         goal = self._processed_actions
+        if self.cfg.shared_gripper:
+            # The rig driver sends the mean of the two clipped carriage targets.
+            # Match it before firmware interpolation. PPO still supplies both raw actions.
+            self._gripper_goal = goal.mean(dim=1, keepdim=True)
+            goal = self._gripper_goal.expand_as(goal)
         if self.cfg.binary:
             # one open/close decision for the whole term, latched: it closes when the mean action falls below
             # -binary_latch_close (-binary_latch if unset), opens when it rises above +binary_latch, and otherwise
@@ -1144,6 +1152,8 @@ class FirmwareJointPositionActionCfg(JointPositionActionCfg):  # noqa: F405
     relative_step: float = 0.0
     """Relative actions: each step the target moves by the action (clamped to [-1, 1]) times this [rad];
     the target starts at the default pose every episode. 0 = absolute targets."""
+    shared_gripper: bool = False
+    """Drive both simulated carriages with the mean of their clipped targets."""
     binary: bool = False
     """Binary open/close (Isaac Lab lift's gripper): the sign of the mean action picks ``binary_close`` or
     ``binary_open`` as every joint's goal, which the move law then approaches."""
