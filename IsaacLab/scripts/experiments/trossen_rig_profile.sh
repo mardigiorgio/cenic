@@ -1,11 +1,12 @@
-# Sourced from IsaacLab by the four rig launchers, the probes and the exporter.
+# Sourced from IsaacLab by the rig launchers, the probes and the exporter.
 # Historic board/tree checkpoints can be replayed with S2R_RIG_PROFILE=legacy.
 export S2R_RIG_PROFILE="${S2R_RIG_PROFILE:-slow}"
 case "$S2R_RIG_PROFILE" in
   slow)
     export S2R_CMD_VEL_CAP="${S2R_CMD_VEL_CAP:-0.5}" S2R_CMD_ACC_CAP="${S2R_CMD_ACC_CAP:-1.0}"
     export S2R_CMD_LEAD="${S2R_CMD_LEAD:-0.3}" S2R_CMD_BRAKE=1 S2R_PLANT=firmware
-    export S2R_PLAN_FROM_MEASURED=0 S2R_GOAL_TIME_PERIODS="3,3"
+    export S2R_PLAN_FROM_MEASURED=0 S2R_GOAL_TIME_PERIODS="3,3" S2R_CMD_ACC_FROM_MOTION=0
+    export S2R_GRIPPER_CLIP=1
     export S2R_LIFT_ANNEAL="${S2R_LIFT_ANNEAL:-100,700}"
     export S2R_HANG_TREE_LIMIT_FROM_PLACEMENT="${S2R_HANG_TREE_LIMIT_FROM_PLACEMENT:-1}"
     export S2R_HANG_STD_RANGE="${S2R_HANG_STD_RANGE:-0.08,0.3}"

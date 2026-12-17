@@ -78,6 +78,7 @@ return moves and two training iterations per task. They do not command a robot.
 
 ```bash
 python scripts/deploy/test_rig_command_profile.py
+python scripts/deploy/test_rig_runtime.py
 scripts/experiments/trossen_rig_smoke.sh
 ```
 

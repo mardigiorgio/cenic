@@ -339,9 +339,8 @@ S2R_CMD_VEL_CAP = float(os.environ.get("S2R_CMD_VEL_CAP", "0"))
 S2R_CMD_ACC_CAP = float(os.environ.get("S2R_CMD_ACC_CAP", "0"))
 # S2R_CMD_ACC_FROM_MOTION=1: the acceleration cap reads the joint's motion from its positions at the two commands
 S2R_CMD_ACC_FROM_MOTION = os.environ.get("S2R_CMD_ACC_FROM_MOTION", "0") == "1"
-# S2R_CMD_BRAKE=1: the shaped command brakes in time to end on the policy's target (a point-to-point profile under
-# the two caps), where the default law only starts slowing once the target is inside one step's reach and runs past
-# it. The rig loop must shape its commands the same way.
+# S2R_CMD_BRAKE=1 uses a discrete stopping distance and consecutive command increments.
+# The deployment runtime must use the same profile.
 S2R_CMD_BRAKE = os.environ.get("S2R_CMD_BRAKE", "0") == "1"
 # S2R_CMD_LEAD=<rad>: the largest lead of the shaped command over the measured joint position. With the speed cap set
 # far above any move and no acceleration cap, the lead is the whole shaping: the command is the policy's target, at

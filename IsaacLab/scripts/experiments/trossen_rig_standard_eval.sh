@@ -99,6 +99,11 @@ row = r
 if task in ("slide", "lift"):
     print(f"   ended early {r['ended_early']} of {r['worlds']}")
 elif task == "tree":
+    if "pre-grasp" not in r["levels"]:
+        for level, record in sorted(r["levels"].items(), key=lambda pair: int(pair[0])):
+            print(f"   level {level} held and home {record['success_at_end']} of {record['worlds']}")
+        print(f"   {path}")
+        sys.exit(0)
     row = r["levels"]["pre-grasp"]
     end = row.get("hung_worlds_at_end", {})
     print(f"   hung {row['hung']} of {row['worlds']}; not hung: {row['not_hung']}")

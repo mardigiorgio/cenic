@@ -52,6 +52,11 @@ class ProfileTest(unittest.TestCase):
         # The profile can attain the configured speed on sufficiently long moves.
         self.assertGreater(np.max(np.abs(np.diff(cmd[:, 1]))) / DT, 0.49)
 
+    def test_one_radian_step_with_lag(self):
+        cmd = self.trace([ONES] * 300)
+        self.assertLessEqual(cmd.max(), 1.0 + 1e-6)
+        np.testing.assert_allclose(cmd[76:], 1.0, atol=1e-6)
+
     def test_reversal_and_chattering_goals(self):
         goals = [ONES] * 35 + [-ONES] * 70 + [ONES, -ONES] * 40 + [ONES] * 220
         cmd = self.trace(goals)

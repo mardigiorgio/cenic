@@ -288,10 +288,9 @@ def _probe(env) -> int:
             if int(reached.sum()) < n or bool(torch.isnan(cmd_at).any()):
                 failures.append(f"the target was reached in {int(reached.sum())} of {n} worlds")
             else:
-                # a move that is not a whole number of per-period speed changes ends up to an eighth of one past
-                # the target: the stopping distance the profile plans with is exact only on that grid
+                # Discrete braking should stop on the target, including fractional moves.
                 over_cmd = float(past_cmd.max())
-                if over_cmd > 1.05 * a_cap * dt * dt / 8.0 + 1e-6:
+                if over_cmd > 2e-6:
                     failures.append(f"the command ran {over_cmd:.5f} rad past the target")
                 # the profile's time on a grid of control steps, and the periods a command limited to the joint's
                 # lead waits for the joint

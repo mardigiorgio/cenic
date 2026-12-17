@@ -924,12 +924,10 @@ class FirmwareJointPositionAction(JointPositionAction):
         return torch.where(mean < -close_at, True, torch.where(mean > self.cfg.binary_latch, False, state))
 
     def _limit_command(self, goal: torch.Tensor) -> torch.Tensor:
-        """The deploy loop's command shaping: the command moves toward the policy's target by at most
-        cmd_vel_cap x period per step; with cmd_acc_cap set, that move differs from the joint's measured
-        motion over the last period by at most cmd_acc_cap x period^2; the command never leads the measured
-        position by more than cmd_lead.
+        """Limit command increments to cmd_vel_cap * period and lead to cmd_lead.
 
-        With cmd_brake the acceleration bound applies to successive command increments.
+        The legacy rule references measured motion. With cmd_brake, successive command
+        increments differ by at most cmd_acc_cap * period**2, including startup from rest.
         Brake toward the lead-limited target and latch a fault on an infeasible step.
         The matching robot-side law is in scripts/deploy/rig_command_profile.py."""
         q = self._asset.data.joint_pos.torch[:, self._joint_ids]

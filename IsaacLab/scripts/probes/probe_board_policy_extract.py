@@ -186,6 +186,7 @@ def main() -> int:
         if not args_cli.zero_policy:
             check_training_motion(env_cfg, args_cli.checkpoint)
         if braked and args_cli.runtime_bundle:
+            torch.backends.cuda.matmul.allow_tf32 = False
             for action in (env_cfg.actions.arm_action, env_cfg.actions.gripper_action):
                 action.goal_time_periods = (3.0, 3.0)
         slow = os.environ.get("S2R_RIG_PROFILE") == "slow"

@@ -91,7 +91,7 @@ class VisionStudentRuntime:
             self.spec = json.load(f)
         profile = self.spec.get("command_profile")
         self._profile = None
-        if bool(profile) != profiled:
+        if (profile is not None) != profiled or (profiled and not profile):
             raise ValueError("Bundle and caller disagree on command shaping. A profiled runtime supplies final arm setpoints.")
         if profiled:
             self.spec["actions"] = profile["actions"]

@@ -1,6 +1,6 @@
 #!/bin/bash
-# The four rig tasks include slide, lift, the cutting board out of the dish rack (TASK=board) and the mug onto
-# the tree (TASK=tree; TASK=tree-outcome is the same task on the outcome reward, trossen_mug_tree/hang_outcome.py).
+# The four rig tasks are slide, lift, board and tree. TASK=tree-outcome selects
+# the alternative mug tree reward from trossen_mug_tree/hang_outcome.py.
 # One train.py call, from scratch unless RESUME_RUN is set.
 #
 #   TASK=board scripts/experiments/trossen_rig_standard.sh
@@ -18,7 +18,7 @@
 # Task knobs, read by the env configs (the values below are the ones the launch sets when the shell leaves them unset):
 #   S2R_CMD_VEL_CAP=0.5 S2R_CMD_ACC_CAP=1.0   six arm joints, discrete braking, 30 Hz
 #   S2R_RIG_PROFILE=legacy                     old checkpoint replay only
-#   S2R_GRIP_BINARY=1                            latched open/close gripper
+#   S2R_GRIP_BINARY=1                            latched open/close gripper on board and tree
 #   S2R_TREE_DIFFICULTY                          tree, resumed runs: where the tree-weight curriculum stood (0 = the
 #                                                heavy start, 1 = the real weight; logged as Curriculum/tree_difficulty)
 #   S2R_HANG_DISCOUNT                            tree: the learner's discount, also used by the task's shaping term
