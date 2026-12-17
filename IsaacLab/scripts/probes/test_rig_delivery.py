@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 """CPU regression checks for the slow lift, board and slide metrics and rewards."""
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -172,39 +173,73 @@ class DeliveryTest(unittest.TestCase):
         pads[..., 2] -= 0.02
         self.assertFalse(rig_pick.grip_geometry(pads)[0].any())
 
-    def test_grip_labels_never_change_reward_or_success(self):
+    def test_side_to_side_uses_span_across_mug_even_on_taper(self):
+        pads = torch.tensor(
+            [
+                [[-0.036, 0, 0.052], [0.036, 0, 0.052]],  # below the widest part of the lip
+                [[-0.031, 0, 0.068], [-0.039, 0, 0.068]],  # rim pinch
+                [[-0.044, 0, 0.120], [0.044, 0, 0.120]],  # wide approach above the lip
+                [[-0.003, 0, 0.015], [0.04, 0, 0.088]],  # vertical separation
+            ]
+        )
+        _, _, wall, outside, _ = rig_pick.grip_geometry(pads)
+        self.assertEqual(outside.tolist(), [True, False, False, False])
+        self.assertTrue(wall[1])
+
+    def test_only_loaded_wide_grip_costs_once_and_delivery_still_counts(self):
         self.cmd._compute_error = lambda: (torch.zeros(4), torch.zeros(4))
         self.cmd._compute_success = lambda d, tilt: d < 0.05
         term = rig_pick.mug_pickup(State(), self.env)
-        wall = torch.zeros(4, dtype=torch.bool)
-        outside = torch.zeros_like(wall)
-        clamped = torch.zeros(4, dtype=torch.bool)
-        state = rig_pick.GripState(torch.zeros(4), wall, outside, torch.zeros_like(wall), clamped, torch.ones(4))
+        wall = torch.tensor([True, False, False, False])
+        outside = torch.tensor([False, True, False, True])
+        clamped = torch.zeros_like(wall)
+        rise = torch.zeros(4)
+        distance = torch.full((4,), 0.20)
+        state = rig_pick.GripState(distance, wall, outside, torch.zeros_like(wall), clamped, rise)
         with patch.object(rig_pick, "grip_state", return_value=state):
             term(self.env)
-            wall[0] = True
-            outside[1] = True
-            self.assertFalse(term(self.env).any())  # Geometry without pressure.
-            clamped[:] = True
+            distance[:] = 0.10
+            # The same reach progress for all openings until the fingers carry load.
+            torch.testing.assert_close(term(self.env) * self.env.step_dt, torch.full((4,), 6.0))
+            clamped[:3] = True
+            torch.testing.assert_close(term(self.env) * self.env.step_dt, torch.tensor([10.0, 0.0, 10.0, 0.0]))
+            self.assertFalse(term(self.env).any())
+            # Contact flicker cannot charge again or collect another grasp bonus.
+            clamped[1] = False
+            term(self.env)
+            clamped[1] = True
+            self.assertFalse(term(self.env).any())
+            rise[:] = 0.05
             for _ in range(lift.SUCCESS_HOLD_STEPS):
                 reward = term(self.env)
-                torch.testing.assert_close(reward, reward[0].expand_as(reward))
-            self.assertEqual(reward[0], 24)
+                torch.testing.assert_close(reward[:3], reward[0].expand(3))
+            torch.testing.assert_close(reward, torch.tensor([24.0, 24.0, 24.0, 0.0]))
             logs = self.finish()
-            self.assertEqual(logs["Metrics/success_rate"], 1.0)
+            self.assertEqual(logs["Metrics/success_rate"], 0.75)
             self.assertEqual(logs["Metrics/lift_outside_grasp"], 0.25)
             self.assertEqual(logs["Metrics/lift_wall_grasp"], 0.25)
+            term.reset(torch.tensor([1, 3]))
+            clamped[[1, 3]] = False
+            rise[[1, 3]] = 0
+            term(self.env)
+            clamped[[1, 3]] = True
+            torch.testing.assert_close(
+                term(self.env, wide_grasp_cost=4.0)[[1, 3]] * self.env.step_dt, torch.full((2,), 6.0)
+            )
 
-    def test_practice_fades_to_home_without_affecting_other_reset_schedules(self):
-        bank = State(params={"bank_fraction": 0.5})
-        self.env.event_manager = State(get_term_cfg=lambda name: bank)
-        for step, expected in ((0, 0.5), (100, 0.5), (400, 0.25), (700, 0.0), (800, 0.0)):
-            self.env.common_step_counter = step
-            lift.anneal_reverse_curriculum(self.env, None, 100, 700, initial_bank_fraction=0.5)
-            self.assertEqual(bank.params["bank_fraction"], expected)
-        bank.params["bank_fraction"] = 0.3
-        lift.anneal_reverse_curriculum(self.env, None, 100, 700)
-        self.assertEqual(bank.params["bank_fraction"], 0.3)
+    def test_slow_lift_starts_from_home_without_approach_curriculum(self):
+        from isaaclab_tasks.contrib.trossen_mug_lift.trossen_plant_cfg import TrossenMugLiftPlantEnvCfg
+
+        with patch.dict(os.environ, S2R_RIG_PROFILE="slow", S2R_LIFT_RIM_GRASP="1", S2R_LIFT_WIDE_GRASP_COST="0"):
+            cfg = TrossenMugLiftPlantEnvCfg()
+            self.assertIsNone(cfg.curriculum.grow_approach)
+            self.assertIsNone(cfg.events.randomize_arm_start)
+            self.assertIsNone(cfg.events.reset_arm_clamp_bank)
+            self.assertEqual(cfg.events.reset_arm_grasp_bank.params["bank_fraction"], 0.0)
+            self.assertEqual(cfg.rewards.pickup.params["wide_grasp_cost"], 0.0)
+            os.environ["S2R_LIFT_WIDE_GRASP_COST"] = "-1"
+            with self.assertRaisesRegex(ValueError, "S2R_LIFT_WIDE_GRASP_COST"):
+                TrossenMugLiftPlantEnvCfg()
 
     def test_empty_retreat_costs_progress_until_the_first_pinch(self):
         self.cmd._compute_error = lambda: (torch.full((4,), 0.22), torch.zeros(4))

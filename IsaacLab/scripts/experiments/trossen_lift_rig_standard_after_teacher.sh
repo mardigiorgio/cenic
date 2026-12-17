@@ -10,7 +10,7 @@ EXPORT=$4
 mkdir -p "$O"
 cd "$(dirname "$0")/../.."
 export OMNI_KIT_ACCEPT_EULA=YES VIRTUAL_ENV=$PWD/../.venv TROSSEN_RAILS=1 PXR_WORK_THREAD_LIMIT=1 \
-  ICF_MAX_RIGID_CONTACT=1024 S2R_LIFT_ANNEAL=100,700
+  ICF_MAX_RIGID_CONTACT=1024
 source scripts/experiments/trossen_rig_profile.sh
 SOLVER=${SOLVER:-icf}
 while systemctl --user is-active --quiet "$UNIT"; do sleep 15; done

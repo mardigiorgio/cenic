@@ -18,7 +18,8 @@
 # Task knobs, read by the env configs (the values below are the ones the launch sets when the shell leaves them unset):
 #   S2R_CMD_VEL_CAP=0.5 S2R_CMD_ACC_CAP=1.0   six arm joints, discrete braking, 30 Hz
 #   S2R_RIG_PROFILE=legacy                     old checkpoint replay only
-#   S2R_LIFT_RIM_GRASP=1                       slow plant lift, use pad geometry and score home separately
+#   S2R_LIFT_RIM_GRASP=1                       slow plant lift, train from home and verify pad contact
+#   S2R_LIFT_WIDE_GRASP_COST=10              one-time cost for clamping across the cup, 0 disables it
 #   S2R_LIFT_SHARED_GRIPPER=1                  match the single driver command on the slow lift
 #   S2R_GRIP_BINARY=1                            latched open/close gripper on board and tree
 #   S2R_TREE_DIFFICULTY                          tree, resumed runs: where the tree-weight curriculum stood (0 = the

@@ -166,7 +166,7 @@ independent verification on the rig. These software checks are not a safety syst
 ## 6. What changed in slow training
 
 - The slide return reward now requires the mug to remain settled at the goal.
-- The lift student trains from home, avoiding grasp-bank offsets it cannot observe.
+- The lift teacher and student start every training episode at home.
 - Board and tree each use 30% practice starts by default, drawn from existing simulated
   poses. The tree also interpolates poses along the last part of the approach.
 - The board curriculum advances on a sustained full-pad hold at the goal.
@@ -182,22 +182,30 @@ independent verification on the rig. These software checks are not a safety syst
 ### Reading mug lift results
 
 `TASK=lift` trains the plant task with a continuous gripper. PPO supplies all
-arm and gripper actions. Initially half the resets start from home and half
-from an open pre-grasp. Between iterations 100 and 700, practice starts
-spread back toward home and their fraction falls linearly to zero. The
-remaining training episodes all start from home. The teacher observes the
-arm and gripper targets that correspond to zero action for each reset.
+arm and gripper actions from home. The slow lift disables `grow_approach`
+and the pregrasp and clamp resets. The pregrasp pose remains available for
+diagnostic replay.
 
 Approaching the mug earns progress until the first grip. Pulling away empty
 gives back that progress. The reward uses the distance from the pad midpoint
-to the mug's bounding cylinder. It gives no preference to a side, jaw opening
-or grasp type. Both pad centres must sit at least 4 mm below the rim and
+to the mug's bounding cylinder. Reaching has no preferred side or jaw
+opening. Both pad centres must sit at least 4 mm below the rim and
 experience opposing forces. The centre of pressure on each finger must
 be within 13.1 mm of its pad centre, the half-diagonal of the face.
 Two pads inside the mouth incur a penalty.
+
+The first verified grip earns 10 points. The first verified side-to-side
+grasp in an episode costs 10 points, cancelling that bonus if it comes first.
+The pads must be on opposite sides of the mug with at least 60 mm between
+them in the plane of the rim. An open gripper incurs no cost during the
+approach. A single-wall pinch earns the ordinary grip reward. Set
+`S2R_LIFT_WIDE_GRASP_COST=0` to compare against a home-only run with no
+wide-grip penalty.
+
 New lifting progress earns partial credit below 4 cm while the grip is valid.
 The delivery reward starts after 30 consecutive qualifying steps and stops if
-the grip or goal is lost. The position target has no tilt requirement.
+the grip or goal is lost. A successful delivery counts regardless of grip
+style. The position target has no tilt requirement.
 
 The standard launcher sets the ceiling on PPO's action standard deviation to
 0.5 through iteration 350, then lowers it to 0.14 by 700 and 0.04 by 900.
@@ -208,10 +216,9 @@ The physical grip check still applies. For the original
 slow lift before pad-based scoring, set `S2R_LIFT_RIM_GRASP=0`.
 
 - `Metrics/success_rate` uses the final second of home episodes.
-  `Metrics/practice_success_rate` reports the other starts independently.
 - `lift_near_rim`, `lift_seated`, `lift_grasped` and `lift_raised` report stages
-  reached at least once. The `lift_wall_grasp` and `lift_outside_grasp` flags
-  describe common grip styles. A valid clamp can fall outside both labels.
+  reached at least once. `lift_outside_grasp` tracks episodes with a verified
+  wide grasp and `lift_wall_grasp` tracks single-wall pinches.
 - Use `success_at_end` for evaluation. Compare `ever_clamped` with
   `ever_lifted` to see whether the grasp held during liftoff.
   `ever_both_inside` detects entry into the cup and `both_grasp_types`

@@ -14,6 +14,9 @@ from .trossen_mug_lift_env_cfg import MUG_RIM_HEIGHT, MUG_RIM_RADIUS
 
 MOUTH_INNER_RADIUS = 0.035
 LIFT_HEIGHT = 0.040
+# A grip across the body spans roughly 75 mm. The wall is only a few mm thick.
+WIDE_GRASP_SPAN = 0.060
+GRASP_BONUS = 10.0
 # Half-diagonal of the 17.1 by 19.6 mm gripping face in stationary_ai.usd.
 PAD_REACH = 0.0131
 
@@ -55,7 +58,7 @@ def pad_positions(env):
 
 
 def grip_geometry(pads):
-    """Distance to the mug envelope, pad depth and diagnostic grip types."""
+    """Distance to the mug envelope, pad depth and grip types in the mug frame."""
     middle = pads.mean(dim=1)
     radial = torch.linalg.vector_norm(middle[:, :2], dim=1)
     # Inside the mug's footprint, reaching the lip is enough. Neither going
@@ -67,12 +70,14 @@ def grip_geometry(pads):
     depth = MUG_RIM_HEIGHT - pads[..., 2]
     both_inside = ((radii < MOUTH_INNER_RADIUS) & (depth > 0)).all(dim=1)
     seated = (depth.amin(dim=1) > 0.004) & (pads[..., 2].amin(dim=1) > 0.0)
-    # Log how PPO grips the mug. These labels do not enter the reward or success test.
+    # Check the measured span across the cup. A large opening during the
+    # approach is free. Only a loaded clamp can incur the wide-grasp cost.
     jaw = pads[:, 0] - pads[:, 1]
+    opposite = (pads[:, 0, :2] * pads[:, 1, :2]).sum(dim=1) < 0
+    outside = seated & opposite & (torch.linalg.vector_norm(jaw[:, :2], dim=1) >= WIDE_GRASP_SPAN)
+    # A one-wall pinch is a diagnostic label only.
     alignment = (middle[:, :2] * jaw[:, :2]).sum(dim=1).abs()
     wall_alignment = alignment / (radial * torch.linalg.vector_norm(jaw, dim=1)).clamp_min(1e-8)
-    opposed = (pads[:, 0, :2] * pads[:, 1, :2]).sum(dim=1) < -0.7 * radii.prod(dim=1)
-    outside = seated & opposed & (radii.amin(dim=1) > 0.0365) & (radii.amax(dim=1) < 0.05)
     straddling = (
         (radii.amin(dim=1) < 0.0355)
         & (radii.amax(dim=1) > 0.0365)
@@ -130,7 +135,7 @@ class mug_pickup(ManagerTermBase):
         self._count[ids] = 0
         self._stable[ids] = False
 
-    def __call__(self, env):
+    def __call__(self, env, wide_grasp_cost: float = GRASP_BONUS):
         state = grip_state(env)
         command = env.command_manager.get_term("object_pose")
         distance, tilt = command._compute_error()
@@ -180,6 +185,9 @@ class mug_pickup(ManagerTermBase):
             lift_outside_grasp=outside,
             lift_raised=lifted,
         )
-        bonus = 10.0 * new[:, 3] + 10.0 * new[:, 4]
-        progress = (reach + improved + bonus) / env.step_dt
+        bonus = GRASP_BONUS * new[:, 3] + 10.0 * new[:, 4]
+        # Charge the first side-to-side clamp once. Let PPO keep earning
+        # lift and delivery credit without an incentive to drop the mug.
+        wide_cost = wide_grasp_cost * new[:, 6]
+        progress = (reach + improved + bonus - wide_cost) / env.step_dt
         return torch.where(valid, progress + 24.0 * self._stable - 3.0 * state.both_inside, 0.0)

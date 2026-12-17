@@ -328,6 +328,32 @@ class TrossenMugLiftPlantEnvCfg(TrossenMugLiftEnvCfg):
         gripper = self.scene.robot.actuators["left_gripper"]
         gripper.stiffness = float(gripper.stiffness) * LIFT_GRIP_GAIN
         gripper.damping = float(gripper.damping) * LIFT_GRIP_GAIN
+        self.observations.policy.enable_corruption = False
+        if rig_pick.enabled() and not isinstance(self, TrossenMugLiftStdEnvCfg):
+            # Every training episode starts at home. Keep the open pose
+            # available to the explicit --pregrasp diagnostic only.
+            self.curriculum.grow_approach = None
+            self.events.randomize_arm_start = None
+            self.events.reset_arm_clamp_bank = None
+            self.events.reset_arm_grasp_bank.params.update(
+                bank_fraction=0.0, pose=_deep_bank_pose(LIFT_GRASP_DEPTH)
+            )
+            self.commands.object_pose.class_type = mdp.RigDeliveryCommand
+            self.scene.pad_object_contact.track_contact_points = True
+            self.rewards = RimPickRewardsCfg()
+            cost = float(os.environ.get("S2R_LIFT_WIDE_GRASP_COST", rig_pick.GRASP_BONUS))
+            if not 0.0 <= cost < float("inf"):
+                raise ValueError("S2R_LIFT_WIDE_GRASP_COST must be finite and nonnegative")
+            self.rewards.pickup.params["wide_grasp_cost"] = cost
+            if rig_pick.shared_gripper():
+                self.actions.gripper_action.shared_gripper = True
+                # Preserve the observation layout of the shared-gripper checkpoints.
+                self.observations.policy.arm_anchor = ObsTerm(func=std.arm_action_anchor)
+                self.observations.policy.grip_anchor = ObsTerm(
+                    func=std.arm_action_anchor, params={"action_name": "gripper_action"}
+                )
+            return
+
         self.rewards.joint_speed = RewTerm(
             func=slide_mdp.joint_speed_over_l2,
             weight=LIFT_SPEED_W,
@@ -365,29 +391,6 @@ class TrossenMugLiftPlantEnvCfg(TrossenMugLiftEnvCfg):
                     "asset_cfg": SceneEntityCfg("robot"),
                 },
             )
-        self.observations.policy.enable_corruption = False
-        if rig_pick.enabled() and not isinstance(self, TrossenMugLiftStdEnvCfg):
-            # One open-gripper practice distribution. The former second reset could
-            # give identical observations a different target for the same gripper action.
-            self.events.reset_arm_clamp_bank = None
-            self.events.reset_arm_grasp_bank.params.update(
-                pose=_deep_bank_pose(LIFT_GRASP_DEPTH), record_as="_held_started"
-            )
-            self.commands.object_pose.class_type = mdp.RigDeliveryCommand
-            self.curriculum.joint_speed_ramp = None
-            self.scene.pad_object_contact.track_contact_points = True
-            self.rewards = RimPickRewardsCfg()
-            if rig_pick.shared_gripper():
-                self.curriculum.grow_approach.params["initial_bank_fraction"] = (
-                    self.events.reset_arm_grasp_bank.params["bank_fraction"]
-                )
-                self.actions.gripper_action.shared_gripper = True
-                # The offset changes with the reset. Let the PPO policy see the
-                # zero-action targets at every step, including during the descent.
-                self.observations.policy.arm_anchor = ObsTerm(func=std.arm_action_anchor)
-                self.observations.policy.grip_anchor = ObsTerm(
-                    func=std.arm_action_anchor, params={"action_name": "gripper_action"}
-                )
 
 
 @configclass
