@@ -181,10 +181,13 @@ def main() -> int:
         if args_cli.seed is not None:
             env_cfg.seed = args_cli.seed
         braked = bool(getattr(env_cfg.actions.arm_action, "cmd_brake", False))
-        if braked and not args_cli.zero_policy:
-            from isaaclab_tasks.utils.rig_motion import check_training_motion
+        from isaaclab_tasks.utils.rig_motion import check_training_motion
 
+        if not args_cli.zero_policy:
             check_training_motion(env_cfg, args_cli.checkpoint)
+        if braked and args_cli.runtime_bundle:
+            for action in (env_cfg.actions.arm_action, env_cfg.actions.gripper_action):
+                action.goal_time_periods = (3.0, 3.0)
         slow = os.environ.get("S2R_RIG_PROFILE") == "slow"
         if slow and args_cli.handover_s > 0.0:
             # Leave the full training horizon for the policy after the approach from home.

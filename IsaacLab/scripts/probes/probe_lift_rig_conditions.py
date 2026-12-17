@@ -132,9 +132,9 @@ def main() -> int:
         shaping = args_cli.cmd_vel_cap > 0.0
         if shaping and getattr(env_cfg.actions.arm_action, "cmd_vel_cap", 0.0) > 0.0:
             raise ValueError("This task already shapes commands. Remove the probe's --cmd_vel_cap.")
-        if getattr(env_cfg.actions.arm_action, "cmd_brake", False):
-            from isaaclab_tasks.utils.rig_motion import check_training_motion
+        from isaaclab_tasks.utils.rig_motion import check_training_motion
 
+        if not args_cli.zero_policy:
             check_training_motion(env_cfg, args_cli.checkpoint)
         env = gym.make(args_cli.task, cfg=env_cfg)
         u = env.unwrapped
@@ -283,7 +283,9 @@ def main() -> int:
                 q_home = robot.data.joint_pos.torch.clone()
                 excursion = torch.zeros_like(q_home)
                 for k in range(horizon - 1):
-                    obs, _, _, _ = env_w.step(policy(obs))
+                    obs, _, done, _ = env_w.step(policy(obs))
+                    held &= ~done.bool()
+                    at_goal_free &= ~done.bool()
                     q_now = robot.data.joint_pos.torch
                     excursion = torch.maximum(excursion, (q_now - q_home).abs())
                     if args_cli.dump_traj:
@@ -339,8 +341,8 @@ def main() -> int:
             "checkpoint": args_cli.checkpoint if not args_cli.zero_policy else "ZERO POLICY",
             "start_alpha": args_cli.alpha,
             "rig_obs": args_cli.rig_obs,
-            "cmd_vel_cap": args_cli.cmd_vel_cap,
-            "cmd_acc_cap": args_cli.cmd_acc_cap,
+            "cmd_vel_cap": args_cli.cmd_vel_cap if shaping else getattr(env_cfg.actions.arm_action, "cmd_vel_cap", 0.0),
+            "cmd_acc_cap": args_cli.cmd_acc_cap if shaping else getattr(env_cfg.actions.arm_action, "cmd_acc_cap", 0.0),
             "episode_s": horizon * float(u.step_dt),
             "solver": args_cli.solver,
             "episodes": int(success.numel()),

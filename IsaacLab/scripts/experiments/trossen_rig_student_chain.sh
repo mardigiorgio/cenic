@@ -29,9 +29,10 @@ PLACEMENTS=${PLACEMENTS-0.25 0}
 LOGS=logs/rsl_rl/trossen_mug_lift
 # the tasks' knobs come from the config and the launchers, not from the shell this was started in
 for v in $(env | grep -oE "^(S2R_|RSL_|ICF_HC)[A-Z0-9_]*"); do unset "$v"; done
+source scripts/experiments/trossen_rig_profile.sh
 say() { echo "$(date +%H:%M:%S) $*" | tee -a "$O/progress.txt"; }
 last_ckpt() { ls "$1" | grep -E '^model_[0-9]+\.pt$' | sort -V | tail -1; }
-hung_of() { "${VIRTUAL_ENV:-$PWD/../.venv}/bin/python" -c "import json,sys; print(json.load(open(sys.argv[1]))['levels']['pre-grasp']['hung'])" "$1"; }
+held_home_count() { "${VIRTUAL_ENV:-$PWD/../.venv}/bin/python" -c "import json,sys; print(json.load(open(sys.argv[1]))['levels']['pre-grasp']['success_at_end'])" "$1"; }
 
 student() { # task, teacher <run>/<ckpt>: distill, evaluate, export; each part once
   local task=$1 teacher=$2 starts=$3
@@ -52,13 +53,13 @@ student() { # task, teacher <run>/<ckpt>: distill, evaluate, export; each part o
   local ckpt; ckpt=$(last_ckpt "$run")
   say "$task: student $(basename "$run")/$ckpt"
   if [ ! -f "$O/done_${task}_eval" ]; then
-    STUDENT=1 STARTS="$starts" TASK=$task CKPT="$run/$ckpt" OUT_DIR="$O" scripts/experiments/trossen_rig_standard_eval.sh >> "$O/${task}_eval.txt" 2>&1
-    say "$task: student evaluated, rc=$? ($O/${task}_eval.txt)"
+    STUDENT=1 STARTS="$starts" TASK=$task CKPT="$run/$ckpt" OUT_DIR="$O" scripts/experiments/trossen_rig_standard_eval.sh >> "$O/${task}_eval.txt" 2>&1 || return 1
+    say "$task evaluated ($O/${task}_eval.txt)"
     # the rig has no measurement of where the bodies stand: from home with every body within a quarter of the task's
     # placement errors, and on its mark
     for K in $PLACEMENTS; do
       echo "== placement errors x $K" >> "$O/${task}_eval.txt"
-      PLACEMENT_SCALE=$K STUDENT=1 STARTS=home TAG_SUFFIX="_place$K" TASK=$task CKPT="$run/$ckpt" OUT_DIR="$O" scripts/experiments/trossen_rig_standard_eval.sh >> "$O/${task}_eval.txt" 2>&1
+      PLACEMENT_SCALE=$K STUDENT=1 STARTS=home TAG_SUFFIX="_place$K" TASK=$task CKPT="$run/$ckpt" OUT_DIR="$O" scripts/experiments/trossen_rig_standard_eval.sh >> "$O/${task}_eval.txt" 2>&1 || return 1
     done
     say "$task: student evaluated at placement scales '$PLACEMENTS'"
     touch "$O/done_${task}_eval"
@@ -82,9 +83,11 @@ if [ ! -f "$O/tree_teacher" ]; then
     PICK=$(cat "$O/tree_teacher_override"); say "tree: teacher from the override file: $PICK"
   elif [ -n "${TREE_CANDIDATE:-}" ] && [ -d "$LOGS/$TREE_CANDIDATE" ]; then
     CK=$(last_ckpt "$LOGS/$TREE_CANDIDATE")
-    STUDENT=1 POLICY=teacher TAG_SUFFIX=_candidate STARTS=home TASK=tree CKPT="$LOGS/$TREE_CANDIDATE/$CK" OUT_DIR="$O" scripts/experiments/trossen_rig_standard_eval.sh >> "$O/tree_candidate_eval.txt" 2>&1
-    H=$(hung_of "$O/${TREE_CANDIDATE}_${CK%.pt}_candidate_home.json" 2> /dev/null || echo -1)
-    say "tree: candidate $TREE_CANDIDATE/$CK hangs $H of 256 from home in the student's world (needs ${TREE_CANDIDATE_MIN_HUNG:-190})"
+    H=-1
+    if STUDENT=1 POLICY=teacher TAG_SUFFIX=_candidate STARTS=home TASK=tree CKPT="$LOGS/$TREE_CANDIDATE/$CK" OUT_DIR="$O" scripts/experiments/trossen_rig_standard_eval.sh >> "$O/tree_candidate_eval.txt" 2>&1; then
+      H=$(held_home_count "$O/${TREE_CANDIDATE}_${CK%.pt}_candidate_home.json" 2> /dev/null || echo -1)
+    fi
+    say "tree candidate $TREE_CANDIDATE/$CK held and home at end $H (needs ${TREE_CANDIDATE_MIN_HUNG:-190})"
     [ "$H" -ge "${TREE_CANDIDATE_MIN_HUNG:-190}" ] && PICK="$TREE_CANDIDATE/$CK"
   fi
   echo "$PICK" > "$O/tree_teacher"
@@ -100,7 +103,7 @@ if [ -n "$GRIP_FORCES" ] && [ ! -f "$O/done_grip_forces" ]; then
     ckpt=$(last_ckpt "$run")
     for F in $GRIP_FORCES; do
       echo "== $task student, gripper clamp $F N" >> "$O/grip_forces.txt"
-      S2R_GRIP_FORCE_N=$F STUDENT=1 STARTS=home TAG_SUFFIX="_grip$F" TASK=$task CKPT="$run/$ckpt" OUT_DIR="$O" scripts/experiments/trossen_rig_standard_eval.sh >> "$O/grip_forces.txt" 2>&1
+      S2R_GRIP_FORCE_N=$F STUDENT=1 STARTS=home TAG_SUFFIX="_grip$F" TASK=$task CKPT="$run/$ckpt" OUT_DIR="$O" scripts/experiments/trossen_rig_standard_eval.sh >> "$O/grip_forces.txt" 2>&1 || exit 1
     done
   done
   say "clamp-force evaluations done ($O/grip_forces.txt)"

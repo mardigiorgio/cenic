@@ -337,10 +337,12 @@ def main() -> int:
         if args_cli.seed is not None:
             env_cfg.seed = args_cli.seed
         braked = bool(getattr(env_cfg.actions.arm_action, "cmd_brake", False))
-        if braked:
-            from isaaclab_tasks.utils.rig_motion import check_training_motion
+        from isaaclab_tasks.utils.rig_motion import check_training_motion
 
-            check_training_motion(env_cfg, args_cli.checkpoint)
+        check_training_motion(env_cfg, args_cli.checkpoint)
+        if braked and args_cli.runtime_bundle:
+            for action in (env_cfg.actions.arm_action, env_cfg.actions.gripper_action):
+                action.goal_time_periods = (3.0, 3.0)
         slow = os.environ.get("S2R_RIG_PROFILE") == "slow"
         if slow and args_cli.handover_s > 0.0 and not args_cli.multi_episode_s:
             # Leave the full training horizon for the policy after the approach from home.
@@ -509,9 +511,15 @@ def main() -> int:
         z0 = (obj.data.root_pos_w.torch - origins)[:, 2].clone()
         group = torch.full((n,), -1, dtype=torch.long, device=dev)
         if levels is not None:
-            ref = torch.tensor([st["object_pose"][:3] for st in levels], device=dev)
+            # Several return poses have the same mug pose and different arm configurations.
+            arm = u.action_manager.get_term("arm_action")
+            ref = torch.tensor(
+                [st["object_pose"][:3] + [st["pose"][name] for name in arm._joint_names] for st in levels],
+                device=dev,
+            )
+            key = torch.cat((obj.data.root_pos_w.torch - origins, u.scene["robot"].data.joint_pos.torch[:, arm._joint_ids]), dim=1)
             group = torch.tensor([st["level"] for st in levels], device=dev)[
-                torch.cdist(obj.data.root_pos_w.torch - origins, ref).argmin(dim=1)
+                torch.cdist(key, ref).argmin(dim=1)
             ]
         alive = torch.ones(n, dtype=torch.bool, device=dev)
         ever = {k: torch.zeros(n, dtype=torch.bool, device=dev) for k in ("held", "lifted", "threaded", "hung")}
@@ -1247,8 +1255,9 @@ def main() -> int:
                 row["carried_not_hung_at_end"]["arm_joints_median"] = [
                     round(float(x), 3) for x in q_arm[stuck].median(dim=0).values
                 ]
-            report["levels"]["pre-grasp" if g < 0 else str(g)] = row
-            print(f"[hang-policy] start {'pre-grasp' if g < 0 else 'level ' + str(g)}: {json.dumps(row)}", flush=True)
+            label = "pre-grasp" if levels is None else str(g)
+            report["levels"][label] = row
+            print(f"[hang-policy] start {label}: {json.dumps(row)}", flush=True)
         if feed is not None:
             report["pose_feed"] = feed.report()
             print(f"[hang-policy] pose feed: {json.dumps(report['pose_feed'])}", flush=True)

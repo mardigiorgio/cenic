@@ -30,6 +30,7 @@ parser.add_argument("--task", choices=TASKS, required=True)
 parser.add_argument("--checkpoint", required=True)
 parser.add_argument("--policy", choices=("own", "teacher"), default="own")
 parser.add_argument("--runtime_bundle")
+parser.add_argument("--placement_scale", type=float)
 parser.add_argument("--solver", default="icf")
 parser.add_argument("--seed", type=int, default=42)
 parser.add_argument("--num_envs", type=int, default=128)
@@ -152,6 +153,7 @@ def evaluate(env, agent_cfg, braked):
         "task": args_cli.task,
         "checkpoint": args_cli.checkpoint,
         "policy": args_cli.policy,
+        "placement_scale": args_cli.placement_scale,
         "seed": args_cli.seed,
         "solver": args_cli.solver,
         "worlds": n,
@@ -181,6 +183,10 @@ def main():
         env_cfg.scene.num_envs = args_cli.num_envs
         env_cfg.seed = args_cli.seed
         apply_solver_choice(env_cfg, args_cli.solver)
+        if args_cli.placement_scale is not None:
+            from isaaclab_tasks.contrib.trossen_mug_lift.trossen_plant_cfg import placement_fraction
+
+            placement_fraction(env_cfg, args_cli.placement_scale)
         env_cfg.curriculum = None
         env_cfg.observations.policy.enable_corruption = False
         if getattr(env_cfg.observations, "student", None) is not None:
@@ -189,10 +195,12 @@ def main():
             if getattr(env_cfg.events, name, None) is not None:
                 setattr(env_cfg.events, name, None)
         braked = getattr(env_cfg.actions.arm_action, "cmd_brake", False)
-        if braked:
-            from isaaclab_tasks.utils.rig_motion import check_training_motion
+        from isaaclab_tasks.utils.rig_motion import check_training_motion
 
-            check_training_motion(env_cfg, args_cli.checkpoint)
+        check_training_motion(env_cfg, args_cli.checkpoint)
+        if braked and args_cli.runtime_bundle:
+            for action in (env_cfg.actions.arm_action, env_cfg.actions.gripper_action):
+                action.goal_time_periods = (3.0, 3.0)
         env = gym.make(args_cli.task, cfg=env_cfg)
         try:
             report = evaluate(env, agent_cfg, braked)

@@ -155,7 +155,7 @@ def attach_teacher_adapter(runner, env, num_iterations: int | None = None) -> No
     make = getattr(u.cfg, "teacher_adapter", None)
     adapter = make(u) if make is not None else None
     fraction = float(u.cfg.teacher_driven_fraction()) if hasattr(u.cfg, "teacher_driven_fraction") else 0.0
-    lr_end = float(u.cfg.final_learning_rate()) if hasattr(u.cfg, "final_learning_rate") else None
+    lr_end = u.cfg.final_learning_rate() if hasattr(u.cfg, "final_learning_rate") else None
     if adapter is not None or fraction > 0.0:
         original_act = alg.act
         drives = torch.zeros(u.num_envs, dtype=torch.bool, device=u.device)
@@ -424,10 +424,12 @@ def _run(args_cli: argparse.Namespace) -> None:
             else:
                 resume_path = get_checkpoint_path(log_root_path, agent_cfg.load_run, agent_cfg.load_checkpoint)
 
-        if os.environ.get("S2R_RIG_PROFILE") == "slow":
+        loading = agent_cfg.resume or agent_cfg.algorithm.class_name == "Distillation"
+        braked = getattr(getattr(getattr(env_cfg, "actions", None), "arm_action", None), "cmd_brake", False)
+        if (braked or os.environ.get("S2R_RIG_PROFILE") == "slow"
+                or (loading and os.path.isfile(os.path.join(os.path.dirname(resume_path), "rig_motion.json")))):
             from isaaclab_tasks.utils.rig_motion import record_training_motion
 
-            loading = agent_cfg.resume or agent_cfg.algorithm.class_name == "Distillation"
             record_training_motion(env_cfg, log_dir, resume_path if loading else None)
 
         env = wrap_training_capture(env, log_dir, args_cli)

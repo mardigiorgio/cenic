@@ -36,6 +36,7 @@ from ..trossen_mug_slide.trossen_sim2real_cfg import (
     _apply_actuation_dr,
     _apply_teacher_dr,
     _pair,
+    apply_dev_video_camera,
     apply_rig_gripper,
 )
 from . import mdp
@@ -248,7 +249,9 @@ def apply_rig_student(cfg, goal: ObsTerm | None = None) -> None:
     # one command carries the arm's and the carriages' targets: they share the episode's delay
     cfg.actions.arm_action.delay_range_s = RIG_STUDENT_DELAY_S
     cfg.actions.gripper_action.delay_like = "arm_action"
-    cfg.actions.arm_action.cmd_acc_from_motion = RIG_STUDENT_ACC_FROM_MOTION
+    cfg.actions.arm_action.cmd_acc_from_motion = (
+        RIG_STUDENT_ACC_FROM_MOTION and not getattr(cfg.actions.arm_action, "cmd_brake", False)
+    )
 
 
 def apply_standard_step(cfg) -> None:
@@ -311,7 +314,10 @@ class TrossenMugLiftPlantEnvCfg(TrossenMugLiftEnvCfg):
         _apply_teacher_dr(self)
         _apply_actuation_dr(self)
         if os.environ.get("S2R_RIG_PROFILE") == "slow":
+            apply_standard_step(self)
+            apply_dev_video_camera(self, eye=(-0.02, -1.4, 0.65), lookat=(-0.02, 0.15, 0.02))
             self.episode_length_s = 10.0
+            self.commands.object_pose.resampling_time_range = (10.0, 10.0)
             self.rewards.early_termination.params["term_keys"].append("command_fault")
         for name in _DYNAMICS_DR_EVENTS:
             setattr(self.events, name, None)
@@ -410,6 +416,20 @@ class TrossenMugLiftPlantDistillEnvCfg(TrossenMugLiftPlantEnvCfg):
                 self.history_length = 5
 
         self.observations.student = StudentObsCfg()
+        if os.environ.get("S2R_RIG_PROFILE") == "slow":
+            # The student has no way to observe the per-reset arm and gripper offsets
+            # of grasp-bank starts. Distill the actual home-only deployment task.
+            self.curriculum = None
+            self.events.randomize_arm_start = None
+            self.events.reset_arm_grasp_bank.params["bank_fraction"] = 0.0
+            if getattr(self.events, "reset_arm_clamp_bank", None) is not None:
+                self.events.reset_arm_clamp_bank.params["bank_fraction"] = 0.0
+
+    def teacher_driven_fraction(self) -> float:
+        return RIG_STUDENT_TEACHER_DRIVEN if self.actions.arm_action.cmd_brake else 0.0
+
+    def final_learning_rate(self) -> float | None:
+        return RIG_STUDENT_FINAL_LEARNING_RATE if self.actions.arm_action.cmd_brake else None
 
 
 @configclass

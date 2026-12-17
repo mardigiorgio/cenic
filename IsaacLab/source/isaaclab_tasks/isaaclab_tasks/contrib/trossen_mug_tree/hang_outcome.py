@@ -223,7 +223,7 @@ class hang_outcome(ManagerTermBase):
         hung = branch_through_handle(env, **branch) & released & calm & on_tree & upright
         self._count = torch.where(hung, self._count + 1.0, torch.zeros_like(self._count))
         self._succeeded |= self._count >= hold_steps
-        self._stable = (self._count >= hold_steps) & ~env.termination_manager.terminated
+        self._stable = (self._count >= hold_steps) & ~env.reset_terminated
         self._holds = hung
 
         # the constraints of this step

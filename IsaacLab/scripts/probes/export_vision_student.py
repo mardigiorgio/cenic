@@ -135,15 +135,16 @@ def main() -> int:
     env_cfg.scene.num_envs = args_cli.num_envs
     env_cfg.seed = 3
     apply_solver_choice(env_cfg, args_cli.solver)
+    from isaaclab_tasks.utils.rig_motion import check_training_motion, motion_contract
+
+    run_dir = os.path.join("logs", "rsl_rl", agent_cfg.experiment_name, args_cli.load_run)
+    check_training_motion(env_cfg, os.path.join(run_dir, args_cli.checkpoint))
     braked = getattr(env_cfg.actions.arm_action, "cmd_brake", False)
     if braked:
         if not args_cli.rig_standard or args_cli.goal_time_periods != 3 or args_cli.steps < 1:
             raise SystemExit("A braked rig needs --rig_standard, three firmware periods and a contract check")
-        from isaaclab_tasks.utils.rig_motion import check_training_motion, motion_contract
-
-        run = os.path.join("logs", "rsl_rl", agent_cfg.experiment_name, args_cli.load_run)
-        check_training_motion(env_cfg, os.path.join(run, args_cli.checkpoint))
         profile = motion_contract(env_cfg)
+        trained_periods = env_cfg.actions.arm_action.goal_time_periods
         for action in (env_cfg.actions.arm_action, env_cfg.actions.gripper_action):
             action.goal_time_periods = (3.0, 3.0)
     if not args_cli.rig_standard:
@@ -171,7 +172,6 @@ def main() -> int:
     kwargs = filter_unsupported_rsl_rl_kwargs(agent_cfg.to_dict())
     runner_cls = DistillationRunner if agent_cfg.class_name == "DistillationRunner" else OnPolicyRunner
     runner = runner_cls(env, kwargs, log_dir=None, device=agent_cfg.device)
-    run_dir = os.path.join("logs", "rsl_rl", agent_cfg.experiment_name, args_cli.load_run)
     load_rsl_rl_checkpoint(runner, os.path.join(run_dir, args_cli.checkpoint))
     policy = runner.get_inference_policy(device=env.unwrapped.device)
     model = runner.alg.get_policy()
@@ -299,7 +299,7 @@ def main() -> int:
     if args_cli.rig_standard:
         import shutil
 
-        lo, hi = arm_term.goal_time_periods
+        lo, hi = trained_periods if braked else arm_term.goal_time_periods
         if not lo <= args_cli.goal_time_periods <= hi:
             raise SystemExit(
                 f"--goal_time_periods {args_cli.goal_time_periods} is outside the trained bracket {(lo, hi)}"
@@ -331,7 +331,11 @@ def main() -> int:
             hard = am.get_term("arm_action")._cmd_hard
             if hard.shape[1:] != (6, 2) or not torch.equal(hard, hard[:1].expand_as(hard)):
                 raise ValueError("Expected the same hard limits on six arm joints in every world")
-            spec["command_profile"] = dict(profile, lower=_plain(hard[0, :, 0]), upper=_plain(hard[0, :, 1]))
+            # Version the action map together with its limiter. Old runtimes that only
+            # understand top-level actions must not silently send unprofiled goals.
+            spec["command_profile"] = dict(
+                profile, lower=_plain(hard[0, :, 0]), upper=_plain(hard[0, :, 1]), actions=spec.pop("actions")
+            )
             spec["deploy"]["command_source"] = "runtime"
             spec["deploy"]["acc_from_motion"] = False
             shutil.copy(

@@ -1,62 +1,38 @@
 # Trossen rig standard
 
-Marco's ruling, 2026-11-16, after the slow lift ran on the real arm: "controlled and smooth, not jerky, slow and
-controlled ... this should be the standard now." Every policy that goes to the Trossen arm is trained and deployed
-this way. Applies to every task whose actuation comes from `trossen_sim2real_cfg._apply_actuation_dr` (tree, lift
-plant) and to any task added later. Task lineup (2026-11-16): slide is cut; the tree is the focus; a cutting board
-replaces the dish in the rack task.
+The slow rig profile covers slide, mug lift, mug tree and cutting board.
+Run the commands below from `IsaacLab/`. The experiment launchers source
+`scripts/experiments/trossen_rig_profile.sh`. Direct Python commands need the same environment.
 
-## The standard in five rules
+## 1. What the speed limits mean
 
-1. **Command limiter in training and at deploy, same numbers.** Arm joints only, gripper exempt:
-   velocity cap 0.5 rad/s, acceleration cap 1.0 rad/s², lead clamp 0.3 rad.
-2. **The deployed policy never observes measured joint velocity.** Teachers may keep privileged inputs (velocity,
-   pad contact, object pose); what runs on the arm is a state student on joint positions, the goal and its own
-   last action, with a 5-step history.
-3. **Identified plant, goal time 3.** `S2R_PLANT=firmware` (default): the controller's 1/N-per-period move law with
-   N = 3, gravity compensation, the identified gains. Deploy with `--goal_time_periods 3`.
-4. **Train from scratch under the limiter**, not fine-tuned from a fast policy. Episodes long enough for the slow
-   motion (10 s for lift and reach). No live viewer during training.
-5. **Gate on a from-home sim eval under the limiter before the arm**, not on the training `success_rate`.
+At 30 Hz the arm can request **0.01667 rad per joint per period**. The change in that
+increment is limited to **0.001111 rad per period**. These correspond to 0.5 rad/s
+and 1.0 rad/s². Each setpoint must be within the joint limits and at most 0.3 rad
+from the latest measured joint position. These are the project's slow-lift settings.
+They bound the six arm commands. The gripper, actual joint speeds, tool speed and
+contact forces need separate checks.
 
-## 1. The command limiter
+The old acceleration rule used the measured motion of a lagging arm. A step in the
+policy target could keep the command moving past the goal. The new command starts
+at measured position from rest. Each increment is compared with the previous
+**command** increment. The remaining distance to the nearer of the goal, joint
+limit and lead clamp determines when to brake. A stationary joint can therefore
+stop accumulating lead before it reaches the clamp. An infeasible command or
+invalid reading terminates that simulation world and faults the runtime.
 
-What it is: about fifteen lines that sit between the policy and the arm and reshape the commanded setpoint every
-control step (1/30 s). It is not a controller setting; the Trossen controller only receives smoother setpoints.
+The simulator uses `FirmwareJointPositionAction` in `trossen_mug_slide/mdp.py`.
+The exported runtime uses `scripts/deploy/rig_command_profile.py` for the same
+trajectory. Both keep the command history across handover. The firmware still
+plans over three control periods. The simulator models this response and applies
+the transport delay to the position and velocity together. Adding another
+low-pass filter or rate limiter changes what the policy controls.
 
-Per step, per arm joint:
-
-- the setpoint moves toward the policy's target by at most `vel_cap x dt` (0.5 x 1/30 = 0.0167 rad);
-- that move differs from the joint's measured motion over the last step by at most `acc_cap x dt²`
-  (1.0 x (1/30)² = 0.0011 rad), so speed ramps up and down and a reversal slows, stops and comes back;
-- the setpoint never leads the measured joint by more than 0.3 rad.
-
-Why: an RL policy's raw targets can jump every step. Sent as-is, the real wrist rings (about 3 Hz, about 30 mrad) on
-fast command reversals, which no sim setting has reproduced, so a policy cannot learn to avoid it. The limiter bounds
-what the arm receives regardless of the policy. Inside training, the policy learns a strategy that works at that pace.
-
-Where:
-
-| Side | Code | Switch |
-|---|---|---|
-| Training | `FirmwareJointPositionAction._limit_command` in `trossen_mug_slide/mdp.py`; wired by `trossen_sim2real_cfg._firmware(..., arm=True)` | env vars `S2R_CMD_VEL_CAP=0.5 S2R_CMD_ACC_CAP=1.0` (0 = off) |
-| Rig | `Arm.command` in `~/trossen/slide_student/deploy_slide_student.py` | `--vel_cap 0.5,0.5,0.5,0.5,0.5,0.5,<gripper> --acc_cap 1.0` |
-
-The deploy acceleration cap is **off unless `--acc_cap` is passed**.
-
-A target that stands still is overrun by this law: the acceleration bound is on the difference from the joint's
-measured motion and the setpoint only slows once the target is within one step's reach, so it arrives at speed and
-turns around behind the target. `scripts/probes/probe_limiter_speed.py --joint J --delta D` measures the overrun of a
-step target and how long the joint takes to stay on it.
-
-`S2R_CMD_BRAKE=1` (training side only; off by default; `Arm.command` on the rig has no such law) replaces it with a
-point-to-point profile under the same two caps: the setpoint's move changes by at most `acc_cap x dt²` per step
-relative to its own last move, and is never larger than the move from which slowing at that rate still ends on the
-target. `probe_limiter_speed.py --check` passes on it and fails on the default law. A policy trained with it needs the
-same law in the rig loop, and it has never been run on the arm.
-
-Industry analogues: libfranka ships `limitRate` (velocity, acceleration and jerk limits on streamed commands);
-Ruckig is an open-source jerk-limited trajectory generator. Replacing the deploy side with Ruckig is a planned upgrade.
+Train a new teacher for each task. A run saves its resolved command settings in
+`rig_motion.json` next to the checkpoints. Resume, distillation, evaluation and
+export compare those settings. Preserve the file when copying checkpoints.
+`S2R_RIG_PROFILE=legacy` is for reproducing historical board and tree runs that
+predate these settings. A slow checkpoint cannot be exported through that path.
 
 ## 1b. Gripper and grasp geometry
 
@@ -90,42 +66,69 @@ Ruckig is an open-source jerk-limited trajectory generator. Replacing the deploy
 | Pad contact forces | allowed | no (no sensor on the rig) |
 | Object pose | allowed | no (no tracker; object on its taped mark) |
 
-The rig runtime (`scripts/deploy/vision_student_runtime.py`) builds exactly `joint_pos`, `target_object_position`,
-`actions` (and `joint_vel`, which the standard does not use). The exporter's contract check proves the runtime
-reproduces the sim policy step by step (tolerance 1e-3).
+The state students use a five-step history. Slide, board and tree students also read the
+arm action anchor. The deployed policy has no measured velocity input. The lift
+uses the continuous gripper from the plant task. Slide holds the gripper open.
+Board and tree use the existing latched gripper.
 
-## 3. Procedure (lift as the worked example; single-line commands)
+## 3. Training and checking one task
 
-Common environment for every Isaac step on TOTL:
+Run the CPU tests, then the Isaac Lab smoke checks. The latter exercise outward and
+return moves and two training iterations per task. They do not command a robot.
 
-```
-export OMNI_KIT_ACCEPT_EULA=YES VIRTUAL_ENV=$PWD/../.venv TROSSEN_RAILS=1 PXR_WORK_THREAD_LIMIT=1 ICF_MAX_RIGID_CONTACT=1024 S2R_CMD_VEL_CAP=0.5 S2R_CMD_ACC_CAP=1.0
-```
-
-Teacher, from scratch (about 3.5 s per iteration at 2048 envs without the viewer):
-
-```
-cd IsaacLab && S2R_LIFT_ANNEAL=100,700 ./isaaclab.sh -p scripts/reinforcement_learning/train.py --rl_library rsl_rl --task IsaacContrib-Lift-Mug-Trossen-Plant-v0 --num_envs 2048 --seed 42 --max_iterations 1000 --solver icf-adaptive physics=newton --run_name <name> --logger wandb --log_project_name hardware-experiments env.episode_length_s=10.0 < /dev/null
+```bash
+python scripts/deploy/test_rig_command_profile.py
+scripts/experiments/trossen_rig_smoke.sh
 ```
 
-Student distillation, export (with contract check) and from-home eval run unattended after the teacher:
-`scripts/experiments/trossen_lift_rig_standard_after_teacher.sh <teacher unit> <teacher run name> <log dir> <export name>` (900 distillation iterations: 300 left the first student underfit).
+Set `TASK` to `slide`, `lift`, `tree` or `board`. The first training command runs
+in the foreground. Choose the teacher and student checkpoints by their results from
+home. The run variables below are directory names under `logs/rsl_rl/trossen_mug_lift/`.
+The checkpoint variables are file names such as `model_900.pt`.
 
-Eval gate (from home, limiter on, real score on the mug):
-
+```bash
+export TASK=tree
+DETACH=0 scripts/experiments/trossen_rig_standard.sh
+CKPT="logs/rsl_rl/trossen_mug_lift/$TEACHER_RUN/$TEACHER_CKPT" STARTS=home scripts/experiments/trossen_rig_standard_eval.sh
+TEACHER_RUN="$TEACHER_RUN" TEACHER_CKPT="$TEACHER_CKPT" DETACH=0 scripts/experiments/trossen_rig_student.sh
+STUDENT=1 STARTS=home CKPT="logs/rsl_rl/trossen_mug_lift/$STUDENT_RUN/$STUDENT_CKPT" scripts/experiments/trossen_rig_standard_eval.sh
+STUDENT_RUN="$STUDENT_RUN" CKPT="$STUDENT_CKPT" NAME="${TASK}_slow" scripts/experiments/trossen_rig_student_export.sh
 ```
-cd IsaacLab && ./isaaclab.sh -p scripts/probes/probe_lift_rig_conditions.py --task IsaacContrib-Lift-Mug-Trossen-Plant-Distill-Play-v0 --checkpoint <student model.pt> --solver icf-adaptive --dump_traj <out.csv> physics=newton env.episode_length_s=10.0 < /dev/null
+
+Read `success_at_end` in the evaluation JSON. It requires the entire last second
+of the first episode. The probes stop one tick before automatic timeout. A reset,
+drop or transient pass cannot qualify. `motion` reports command speed, acceleration,
+lead, runtime disagreement and sampled simulated joint velocities separately.
+
+| Task | Policy time | Extra handover from home | Final condition |
+|---|---:|---:|---|
+| Slide | 12 s | 0 s | Mug upright, quiet and within 5 cm of goal, arm quiet at home |
+| Lift | 10 s | 0 s | Mug clamped and within 5 cm of goal |
+| Mug tree | 20 s | 5 s | Mug hanging at rest, hand released and arm at home |
+| Cutting board | 18 s | 5 s | Board clamped at its goal |
+
+The exporter compares raw actions, arm goals, gripper latch and the final arm
+commands against the simulator. It then runs the exported code in a separate
+from-home simulation. The launcher leaves the new files in a staging directory
+on failure, including if no world finishes successfully. A nonzero count alone
+does not establish repeatability or hardware readiness. Review the full count,
+failure modes and measured speed traces before considering hardware.
+The default export folder is `~/Documents/code/to_rig`.
+
+```bash
+python scripts/deploy/deploy_slide_student.py --dry_run --profiled --no_log --export "$HOME/Documents/code/to_rig/${TASK}_slow"
 ```
 
-Deploy (hand on the e-stop, object on its mark):
-
-```
-cd ~/trossen && uv run python slide_student/deploy_slide_student.py --export ~/Documents/code/to_rig/<export> --goal_time_periods 3 --vel_cap 0.5,0.5,0.5,0.5,0.5,0.5,1.0 --acc_cap 1.0 --gripper policy --seconds 10 --note "<note>"
-```
-
-Practicalities: launch long jobs with `systemd-run --user --unit=<name> --collect`; launch Isaac with `< /dev/null`;
-remove stale `/dev/shm/sem.carb*` files of dead processes if Kit hangs at start; W&B clips appear under the media key
-`video` (search `video` in the workspace).
+The dry run uses synthetic joint readings. The repository driver is distinct from
+the separate checkout at `~/trossen/slide_student`. A profiled driver must load
+the new runtime with `profiled=True` and use `arm_targets` exactly once as the
+six final setpoints. `arm_goal` is for diagnostics. The versioned action map lives
+under `command_profile.actions`. Legacy runtimes cannot load that map.
+The repository driver checks joint order and the starting pose. It rejects
+overrides that would change the profile, stops issuing new commands after a missed
+full period and leaves the last target in place at the end. Its gripper unit
+conversion, joint order, timing, stop behavior and actual joint motion need
+independent verification on the rig. These software checks are not a safety system.
 
 ## 4. Evidence
 
@@ -153,15 +156,21 @@ remove stale `/dev/shm/sem.carb*` files of dead processes if Kit hangs at start;
 - **Grip force unmeasured** on the rig (sim pinch 4-7.5 N per pad).
 - **`success_rate` is too strict** for slow policies during the curriculum (full delivery only); use the from-home eval.
 
-## 6. To bring every task onto the standard
+## 6. What changed in slow training
 
-| Task | Limiter plumbing | Deployed policy without velocity | Status |
-|---|---|---|---|
-| Reach | yes (env vars) | yes (`S2R_REACH_NO_VEL=1`) | run 8 had the limiter at deploy only; retrain with it in training, 10 s episodes |
-| Lift (plant) | yes | yes (state student) | in progress |
-| Slide | yes | **no**: student group has `joint_vel` | **cut** (Marco, 2026-11-16) |
-| Tree (focus) | yes | **no**: student group has `joint_vel` (`trossen_mug_tree/trossen_sim2real_cfg.py`) | teacher trains with the tree free (section 7); no student yet |
-| Rack (cutting board replaces the dish) | **no** shared sim2real config | n/a | teacher trains with the rack and the board free, on the firmware plant and the limiter (section 7); no student yet |
+- The slide return reward now requires the mug to remain settled at the goal.
+- The lift student trains from home, avoiding grasp-bank offsets it cannot observe.
+- Board and tree each use 30% recorded starts by default. These are existing simulation
+  reset states in JSON. No new demonstration or camera recording is required.
+- The board curriculum advances on a sustained clamped hold at the goal.
+- The tree curriculum uses a 0.55 to 1.0 kg starting bracket and progresses to the
+  configured target bracket. Insertion guidance projects the branch radius through
+  the handle opening. The previous 10 mm lateral plateau could give full alignment
+  credit to a branch that would hit the rim. A released mug must actually hang to earn
+  the hang reward. The home potential and curriculum use the current stable hang.
+  `task_done` also requires the arm to remain home.
+- These settings are training hypotheses. The historical results in sections 4 and 5
+  predate this profile.
 
 ## 7. Board and tree with every body free (2026-12-10)
 
@@ -237,7 +246,7 @@ TASK=tree CKPT=logs/rsl_rl/trossen_mug_lift/<run>/model_N.pt scripts/experiments
 
 Where these two tasks differ from the five rules, each waiting for a ruling or for work:
 
-- **Limiter.** They train at 1.0 rad/s and 4.0 rad/s² (rule 1: 0.5 and 1.0). Not run on the arm.
+- **Limiter.** The slow launchers use section 1. Historical board and tree runs used 1.0 rad/s and 4.0 rad/s².
 - **Actions.** Absolute joint targets; the episode's action anchor is an observation. No relative actions (Marco,
   2026-12-08).
 - **Gripper.** Latched binary open/close (`S2R_GRIP_BINARY=1`); the rig runtime carries the same latch and the
@@ -292,18 +301,16 @@ world, with the arm's plant on brackets around the identified one.
 | Arm gains | the identified plant | stiffness and damping each scaled per episode |
 | Firmware goal time | 3 periods | a bracket around 3 periods |
 | Command delay | the plant's transport delay | drawn per episode from a bracket (`S2R_STUDENT_DELAY_S`); the carriages share the arm's |
-| Limiter's reading of the joint's motion | velocity at the command | change of position between the last two commands (`S2R_STUDENT_ACC_FROM_MOTION`) |
+| Acceleration reference | Previous command increment | Previous command increment |
 | Placement of the bodies | the task's ranges | the task's ranges times `S2R_STUDENT_PLACEMENT_SCALE` |
 | Gripper action | the latch's raw action | the latch state the teacher commanded, a margin beyond its threshold (`S2R_STUDENT_GRIPPER_TARGET_MARGIN`) |
 | Who steps the episode | the teacher | the student, and in a share of the episodes the teacher (`S2R_STUDENT_TEACHER_DRIVEN`) |
 | Learning rate | PPO's schedule | geometric decay to `S2R_STUDENT_FINAL_LR` over the run |
 | Tree task: a dropped mug | the episode goes on | ends the episode (`mug_down`) |
 
-The limiter's acceleration cap compares the command's move with the joint's motion over the last period. Read from
-the velocity at the instant of the command, that motion also carries the joint's motion within the period, which
-depends on when in the period the delayed target lands: a teacher evaluated at another delay than it trained on then
-fails. The student's limiter reads the motion from positions, which the rig's loop computes from the same two
-readings (`spec.json` `deploy.acc_from_motion`, `Arm.command` in the rig script).
+The slow profile uses position feedback for the lead clamp and command history for
+acceleration. The legacy setting `S2R_STUDENT_ACC_FROM_MOTION` has no effect on
+braked commands.
 
 The gripper is a latch: it closes on an action below one threshold, opens on an action above another, and keeps
 its state in between. A teacher changes it by one step beyond a threshold and then rests in the dead band, and it
@@ -374,19 +381,10 @@ each kind of episode, and the learning rate over the run; `--break_it` puts in f
 script steps the env with the adapter's targets while the teacher acts: a teacher must do there what it does on
 its raw actions.
 
-Checks of the command path: `scripts/probes/probe_command_delay.py` (the delay counted from the drive targets, the
-limiter's bound from recorded positions; `--break_it` puts in faults the checks must catch) and
-`scripts/deploy/check_rig_limiter.py` (the rig script's `Arm.command` replayed on a trace of the simulation's
-limiter). `scripts/probes/probe_rig_layout.py` prints where the bodies stand in the arm's base frame.
-
-On the rig (the loop settings come from the bundle's `spec.json`; the runtime makes the move from home itself):
-
-```
-cd ~/trossen && uv run python slide_student/deploy_slide_student.py --export ~/Documents/code/to_rig/<bundle>
-```
-
-Not run on the arm: the limiter at 1.0 rad/s and 4.0 rad/s², the limiter on position differences, the latched
-gripper, the handover moves, the hold before the gripper opens at the end of a board trial.
+The old `probe_command_delay.py` and `check_rig_limiter.py` replay the legacy motion
+rule. For slow commands use `probe_limiter_speed.py --moves 2 --check` in the
+profile environment and section 3's export replay. The layout probe
+`scripts/probes/probe_rig_layout.py` reports the body positions in the arm frame.
 
 Videos: a viewer makes the physics model load the visual-only shapes, and the friction randomization then lands on
 the wrong shapes. `S2R_DEV_VIDEO=1` (set by the launcher) keeps the model free of visual shapes and draws the collision

@@ -60,7 +60,10 @@ fi
 if [ -n "${PLACEMENT_SCALE:-}" ]; then EXTRA+=(--placement_scale "$PLACEMENT_SCALE"); fi
 # TEACHER_LABELS=1 (with POLICY=teacher): the teacher acts on its actions as the task shapes them into the student's
 # targets, which is what it then reads back as its last action in a distillation rollout
-if [ "${TEACHER_LABELS:-0}" = "1" ]; then EXTRA+=(--teacher_labels); fi
+if [ "${TEACHER_LABELS:-0}" = "1" ]; then
+  [[ "$TASK" = tree || "$TASK" = board ]] || { echo "Teacher labels apply to tree and board" >&2; exit 2; }
+  EXTRA+=(--teacher_labels)
+fi
 if [ -n "${PROBE_ARGS:-}" ]; then read -r -a _probe_args <<< "$PROBE_ARGS"; EXTRA+=("${_probe_args[@]}"); fi
 # All tasks use the checkpoint directory and basename for result names.
 OUT_DIR=${OUT_DIR:-../runlogs/rig_standard/eval}

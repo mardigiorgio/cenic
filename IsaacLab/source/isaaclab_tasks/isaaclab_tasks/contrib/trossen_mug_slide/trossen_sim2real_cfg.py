@@ -367,6 +367,7 @@ def _firmware(action_cfg, clip=None, arm=False):
         goal_time_periods=S2R_GOAL_TIME_PERIODS,
         plan_from_measured=os.environ.get("S2R_PLAN_FROM_MEASURED", "0") == "1",
         delay_substeps=S2R_DELAY_SUBSTEPS,
+        delay_velocity=S2R_CMD_BRAKE,
     )
 
 

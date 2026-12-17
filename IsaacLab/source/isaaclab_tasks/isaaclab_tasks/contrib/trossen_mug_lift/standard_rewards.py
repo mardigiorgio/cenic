@@ -22,7 +22,7 @@ import torch
 from isaaclab.managers import ManagerTermBase, SceneEntityCfg
 from isaaclab.utils.math import combine_frame_transforms, quat_apply, quat_apply_inverse, quat_inv, quat_mul
 
-from .mdp import _finite, _grasp_gate
+from .mdp import SUCCESS_HOLD_STEPS, _finite, _grasp_gate
 
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
@@ -45,6 +45,29 @@ def object_lifted(
 def object_held(env: ManagerBasedRLEnv, sensor_name: str, threshold: float = 0.01, gate: str = "clamp") -> torch.Tensor:
     """1 while the gripper holds the object in an opposed grasp (the family's grasp test)."""
     return _grasp_gate(env, sensor_name, threshold, gate).float()
+
+
+class held_at_goal(ManagerTermBase):
+    """Preserve the grasp reward and track an uninterrupted final hold for the board curriculum."""
+
+    def __init__(self, cfg, env: ManagerBasedRLEnv):
+        super().__init__(cfg, env)
+        self._count = torch.zeros(env.num_envs, device=env.device, dtype=torch.long)
+        self._stable = torch.zeros_like(self._count, dtype=torch.bool)
+
+    def reset(self, env_ids=None):
+        ids = slice(None) if env_ids is None else env_ids
+        self._count[ids] = 0
+        self._stable[ids] = False
+
+    def __call__(self, env: ManagerBasedRLEnv, sensor_name: str, threshold: float = 0.01, gate: str = "clamp"):
+        held = object_held(env, sensor_name, threshold, gate)
+        command = env.command_manager.get_term("object_pose")
+        inside = command._compute_success(*command._compute_error())
+        valid = inside & held.bool() & ~env.reset_terminated
+        self._count[:] = torch.where(valid, self._count + 1, 0)
+        self._stable[:] = self._count >= SUCCESS_HOLD_STEPS
+        return held
 
 
 def object_lifted_held(
@@ -575,6 +598,7 @@ class arm_home_potential(ManagerTermBase):
         gamma: float,
         success_term: str,
         asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+        require_stable: bool = False,
     ) -> torch.Tensor:
         term = env.reward_manager.get_term_cfg(success_term).func
         asset = env.scene[asset_cfg.name]
@@ -583,7 +607,10 @@ class arm_home_potential(ManagerTermBase):
             - asset.data.default_joint_pos.torch[:, asset_cfg.joint_ids],
             dim=-1,
         )
-        phi = w * term._succeeded.float() * (1.0 - torch.clamp(d, max=d_max) / d_max)
+        valid = term._stable if require_stable else term._succeeded
+        phi = w * valid.float() * (1.0 - torch.clamp(d, max=d_max) / d_max)
+        if require_stable:
+            phi = torch.where(valid, _finite(phi), 0.0)
         shaped = (gamma * phi - self._phi_prev) / env.step_dt
         self._phi_prev[:] = phi
         return shaped

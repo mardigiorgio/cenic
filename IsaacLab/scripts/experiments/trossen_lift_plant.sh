@@ -22,7 +22,7 @@ export VIRTUAL_ENV="${VIRTUAL_ENV:-$PWD/../.venv}"
 export TROSSEN_RAILS=1 PXR_WORK_THREAD_LIMIT=1 ICF_MAX_RIGID_CONTACT=1024
 export OMNI_KIT_ACCEPT_EULA=YES
 source scripts/experiments/trossen_rig_profile.sh
-SOLVER=${SOLVER:-icf-adaptive}; SEED=${SEED:-42}; NUM_ENVS=${NUM_ENVS:-2048}; ITERS=${ITERS:-1000}
+SOLVER=${SOLVER:-icf}; SEED=${SEED:-42}; NUM_ENVS=${NUM_ENVS:-2048}; ITERS=${ITERS:-1000}
 WANDB_PROJECT=${WANDB_PROJECT:-hardware-experiments}
 NAME="s2r-teacher-lift-plant-$SOLVER${RUN_SUFFIX:-}-s$SEED"
 if [ "${SMOKE:-0}" = "1" ]; then

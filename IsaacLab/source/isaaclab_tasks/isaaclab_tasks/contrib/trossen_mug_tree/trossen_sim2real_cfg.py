@@ -718,6 +718,7 @@ class TrossenMugHangStdEnvCfg(TrossenMugHangEnvCfg):
             self.rewards.carry_insert.params["branch_radius"] = _GOAL_BRANCH_COL[2]
             self.rewards.hung.params.update(home_cfg=_ARM_JOINTS, home_tol=HANG_HOME_TOL)
             self.rewards.progress.params["boundary_safe"] = True
+            self.rewards.home_progress.params["require_stable"] = True
         if getattr(self.actions.arm_action, "cmd_brake", False):
             self.rewards.early_termination.params["term_keys"].append("command_fault")
         self.terminations.task_complete = None

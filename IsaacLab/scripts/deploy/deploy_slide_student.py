@@ -32,7 +32,10 @@ from vision_student_runtime import RateLimit, VisionStudentRuntime
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument("--export", type=str, required=True, help="directory with policy.pt and spec.json")
-parser.add_argument("--seconds", type=float, default=6.0, help="episode length (the sim episode is 5 s)")
+parser.add_argument("--seconds", type=float, help="trial length, defaults to the profiled bundle's duration or 6 s")
+parser.add_argument(
+    "--profiled", action="store_true", help="accept final setpoints from a checked slow rig bundle"
+)
 parser.add_argument("--dry_run", action="store_true", help="synthetic cameras and arm: loop timing only")
 parser.add_argument("--device", type=str, default="cpu")
 parser.add_argument("--ip", type=str, default="192.168.1.2", help="follower arm controller IP")
@@ -57,7 +60,7 @@ parser.add_argument(
 parser.add_argument(
     "--goal_time_periods",
     type=float,
-    default=10.0,
+    default=None,
     help="goal_time sent with each setpoint, in control periods. 1 = the firmware plans to arrive exactly when "
     "the next setpoint lands and brakes to zero there (a 30 Hz stutter if it does); 2 or 3 = it is still moving "
     "when the next setpoint replaces the goal, so the motion stays continuous",
@@ -237,6 +240,7 @@ class SyntheticRig:
     """Stand-in for --dry_run: still frames, joints resting at the spec's defaults."""
 
     def __init__(self, spec: dict):
+        self.profiled = "command_profile" in spec
         self.names = spec["obs_groups_2d"]
         self.hw = (480, 640)
         self.q = np.array(spec["joints"]["default_pos"], dtype=np.float32)
@@ -249,19 +253,46 @@ class SyntheticRig:
         return self.q.copy(), np.zeros_like(self.q)
 
     def command(self, arm_targets, gripper_targets, goal_time=0.0, ff_vel=None):
-        self.q[: len(arm_targets)] = 0.9 * self.q[: len(arm_targets)] + 0.1 * arm_targets
+        if self.profiled:
+            self.q += (np.concatenate((arm_targets, gripper_targets)) - self.q) / 3.0
+        else:
+            self.q[: len(arm_targets)] = 0.9 * self.q[: len(arm_targets)] + 0.1 * arm_targets
 
     def close(self):
         pass
 
 
 def main() -> int:
-    rt = VisionStudentRuntime(args.export, device=args.device)
+    rt = VisionStudentRuntime(args.export, device=args.device, profiled=args.profiled)
     spec = rt.spec
     period = 1.0 / float(spec["control_hz"])
+    if args.profiled:
+        # Reject incompatible paths before opening the hardware connection.
+        if not (args.dry_run or args.check) and not spec.get("home_check", {}).get("success_at_end", 0):
+            raise SystemExit("A profiled trial needs a successful from-home simulation with this bundle")
+        if (args.trajectory or args.home or args.snap_setpoints or args.feedforward
+                or args.cap_scale != 1.0 or args.lag_beta != 1.0 or args.goal_time_periods not in (None, 3)):
+            raise SystemExit("Profiled trials require the bundle's setpoints and three firmware periods")
+        arm_names = [f"follower_left_joint_{j}" for j in range(6)]
+        grip = ["follower_left_left_carriage_joint", "follower_left_right_carriage_joint"]
+        if (spec["joints"]["names"][:6] != arm_names or sorted(spec["joints"]["names"][6:]) != sorted(grip)
+                or spec["actions"]["arm"]["joint_names"] != arm_names
+                or sorted(spec["actions"]["gripper"]["joint_names"]) != sorted(grip)):
+            raise SystemExit("The profiled bundle's joints do not match this driver")
+        args.goal_time_periods = 3.0
+        args.no_sag_comp = True
+        # Hold the last target. Automatic homing would bypass the profile and could release a held object.
+        args.no_home_after = True
+        duration = float(spec["deploy"]["seconds"])
+        args.seconds = duration if args.seconds is None else args.seconds
+        if not np.isfinite(duration) or not period <= args.seconds <= duration:
+            raise SystemExit("Invalid duration for profiled trial")
+    else:
+        args.seconds = 6.0 if args.seconds is None else args.seconds
+        args.goal_time_periods = 10.0 if args.goal_time_periods is None else args.goal_time_periods
     caps = spec.get("velocity_cap_per_joint_rad_s") or [None] * len(spec["joints"]["names"])
     caps = [None if c is None else c * args.cap_scale for c in caps]
-    limiter = RateLimit(caps, period)
+    limiter = None if args.profiled else RateLimit(caps, period)
     sag = np.zeros(6, dtype=np.float32)
     if not args.no_sag_comp and spec.get("sag_compensation_rad"):
         sag = np.array(spec["sag_compensation_rad"][:6], dtype=np.float32)
@@ -304,6 +335,12 @@ def main() -> int:
                     print(f"[check] wrote snap_{n}.png (camera) and snap_{n}_student.png (what the student sees)")
             cams.close()
             return 0
+        if args.profiled:
+            q, qd = arm.read()
+            offset = np.abs(q - np.asarray(spec["joints"]["default_pos"]))
+            if (not np.isfinite(q).all() or not np.isfinite(qd).all()
+                    or offset[:6].max() > 0.05 or offset[6:].max() > 0.004 or np.abs(qd[:6]).max() > 0.05):
+                raise SystemExit("Expected a stationary arm at the bundle's open home pose")
         arm.arm_position_mode()
     rt.reset()
     steps = int(args.seconds / period)
@@ -325,6 +362,7 @@ def main() -> int:
     names = spec["joints"]["names"]
     log_rows = []
     q_prev = None
+    last_send = None
     for k in range(steps):
         deadline = t0 + (k + 1) * period
         frames = cams.latest()
@@ -345,7 +383,7 @@ def main() -> int:
         if args.lag_beta < 1.0:
             lagged = wanted if lagged is None else lagged + args.lag_beta * (wanted - lagged)
             wanted = lagged
-        target = limiter(wanted, q)
+        target = wanted if args.profiled else limiter(wanted, q)
         ff = None
         if args.feedforward:
             prev_sent = target if sent_prev is None else sent_prev
@@ -354,6 +392,12 @@ def main() -> int:
             )
             ff = ff7
         sent_prev = target.copy()
+        if args.profiled:
+            # Never burst out late ticks to catch up with an old deadline.
+            if last_send is not None and time.monotonic() - last_send > 2.0 * period:
+                raise RuntimeError("Missed a full control period. Aborting the trial.")
+            last_send = time.monotonic()
+            deadline = last_send + period
         arm.command(target[:6], target[6:8], goal_time, ff)
         if not args.no_log:
             q_next, qd_next = arm.read()
@@ -372,6 +416,7 @@ def main() -> int:
         if now > deadline:
             late += 1
         else:
+            # Acquire the next joint reading at the next tick, after the wait.
             time.sleep(deadline - now)
     wall = time.monotonic() - t0
     print(f"[deploy] {steps} steps in {wall:.2f} s ({steps / wall:.1f} Hz), {late} late steps")

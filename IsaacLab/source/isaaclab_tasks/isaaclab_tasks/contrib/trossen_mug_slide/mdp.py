@@ -483,6 +483,7 @@ class delivery_fsm(ManagerTermBase):
         robot_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
         object_cfg: SceneEntityCfg = SceneEntityCfg("object"),
         arm_cfg: SceneEntityCfg = SceneEntityCfg("robot", joint_names="follower_left_joint_[0-5]"),
+        require_settled: bool = False,
     ) -> torch.Tensor:
         robot = env.scene[robot_cfg.name]
         obj = env.scene[object_cfg.name]
@@ -491,6 +492,8 @@ class delivery_fsm(ManagerTermBase):
             robot.data.root_pos_w.torch, robot.data.root_quat_w.torch, command[:, :3]
         )
         dist = torch.norm(des_pos_w[:, :2] - obj.data.root_pos_w.torch[:, :2], dim=1)
+        if require_settled:
+            dist = torch.linalg.vector_norm(des_pos_w - obj.data.root_pos_w.torch, dim=1)
         quat = obj.data.root_quat_w.torch
         up_z = 1.0 - 2.0 * (quat[:, 0] * quat[:, 0] + quat[:, 1] * quat[:, 1])
         z_local = obj.data.root_pos_w.torch[:, 2] - env.scene.env_origins[:, 2]
@@ -512,6 +515,9 @@ class delivery_fsm(ManagerTermBase):
         reward = (
             home_w * (1.0 - torch.tanh(dq / home_std)) + home_bonus_w * at_home.float() + disturb_w * disturbed.float()
         )
+        if require_settled:
+            # Returning the arm is useful only while the mug remains upright and stationary at its mark.
+            reward = torch.where(at_goal, reward, torch.full_like(reward, disturb_w))
         return _finite(torch.where(self.stage == 1, reward, torch.zeros_like(reward)))
 
 
@@ -822,6 +828,7 @@ class FirmwareJointPositionAction(JointPositionAction):
         self._target = torch.zeros(n, d, device=dev)
         self._target_prev = torch.zeros(n, d, device=dev)
         self._vel = torch.zeros(n, d, device=dev)
+        self._vel_prev = torch.zeros_like(self._vel) if cfg.cmd_brake or cfg.delay_velocity else None
         self._beta = torch.full((n, 1), 1.0 / cfg.goal_time_periods[0], device=dev)
         self._period = float(env.step_dt)
         self._delay_substeps = (
@@ -895,6 +902,8 @@ class FirmwareJointPositionAction(JointPositionAction):
         if self.cfg.cmd_vel_cap > 0.0:
             goal = self._limit_command(goal)
         self._target_prev[:] = self._target
+        if self._vel_prev is not None:
+            self._vel_prev[:] = self._vel
         if self.cfg.plan_from_measured:
             # re-plan each period from where the joints are, not from the previous plan
             self._planned[:] = self._asset.data.joint_pos.torch[:, self._joint_ids]
@@ -997,7 +1006,9 @@ class FirmwareJointPositionAction(JointPositionAction):
         if self.cfg.delay_like is not None:
             delay_env = self._env.action_manager.get_term(self.cfg.delay_like)._delay_env
         if delay_env is not None and self._applies_per_step > 1:
-            target = torch.where(self._substep < delay_env, self._target_prev, self._target)
+            waiting = self._substep < delay_env
+            target = torch.where(waiting, self._target_prev, self._target)
+            velocity = torch.where(waiting, self._vel_prev, self._vel) if self._vel_prev is not None else self._vel
         else:
             delayed = (
                 delay_env is None
@@ -1006,8 +1017,9 @@ class FirmwareJointPositionAction(JointPositionAction):
                 and self._substep < self._delay_substeps
             )
             target = self._target_prev if delayed else self._target
+            velocity = self._vel_prev if delayed and self._vel_prev is not None else self._vel
         self._asset.set_joint_position_target(target, joint_ids=self._joint_ids)
-        self._asset.set_joint_velocity_target(self._vel, joint_ids=self._joint_ids)
+        self._asset.set_joint_velocity_target(velocity, joint_ids=self._joint_ids)
         self._substep += 1
 
     def reset(self, env_ids=None):
@@ -1026,6 +1038,8 @@ class FirmwareJointPositionAction(JointPositionAction):
         self._target[env_ids] = start
         self._target_prev[env_ids] = start
         self._vel[env_ids] = 0.0
+        if self._vel_prev is not None:
+            self._vel_prev[env_ids] = 0.0
         self._cmd_fresh[env_ids] = True
         self._cmd_fault[env_ids] = False
         self._rel_goal[env_ids] = default
@@ -1045,6 +1059,8 @@ class FirmwareJointPositionActionCfg(JointPositionActionCfg):  # noqa: F405
     class_type: type = FirmwareJointPositionAction
     goal_time_periods: tuple[float, float] = (3.0, 3.0)
     """Per-episode goal_time in control periods; the plan moves 1/N of the remaining error per period."""
+    delay_velocity: bool = False
+    """Delay the firmware velocity together with its matching position target."""
     delay_substeps: int = 1
     """Physics substeps at the start of each period during which the previous target still applies."""
     delay_s: float | None = None

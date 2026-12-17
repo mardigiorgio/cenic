@@ -65,7 +65,7 @@ class TrossenSlideStdEnvCfg(TrossenMugSlideTeacherEnvCfg):
         self.rewards.arm_settled.weight = 1.0
         self.rewards.arm_settled.params.update(vel_std=0.3, max_speed=0.05, min_up_cos=0.87)
         self.rewards.delivery.params.update(
-            hold_steps=SUCCESS_HOLD_STEPS, min_up_cos=0.87, max_speed=0.05, home_std=2.0
+            hold_steps=SUCCESS_HOLD_STEPS, min_up_cos=0.87, max_speed=0.05, home_std=2.0, require_settled=True
         )
 
 

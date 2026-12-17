@@ -403,7 +403,7 @@ class hang_progress_potential(ManagerTermBase):
         if boundary_safe:
             # Match outcome guidance. Do not pay for a recorded start or for the
             # potential left on a true failure. Time limits still bootstrap.
-            phi = torch.where(env.termination_manager.terminated, 0.0, phi)
+            phi = torch.where(env.reset_terminated, 0.0, phi)
             shaped = torch.where(self._fresh, 0.0, gamma * phi - self._phi_prev) / env.step_dt
             self._fresh[:] = False
         else:
@@ -466,7 +466,7 @@ class hung_released(ManagerTermBase):
         self._succeeded |= self._count >= hold_steps
         # Count a success for the curriculum only if the most recent full hold window
         # survives through the episode's last step. Keep the original latch for one-off payments.
-        self._stable = (self._count >= hold_steps) & ~env.termination_manager.terminated
+        self._stable = (self._count >= hold_steps) & ~env.reset_terminated
         if home_cfg is not None:
             robot = env.scene[home_cfg.name]
             pos = robot.data.joint_pos.torch[:, home_cfg.joint_ids]

@@ -30,10 +30,52 @@ case "$TASK" in
   tree) TASK_ID=IsaacContrib-MugHang-Trossen-Std-Distill-Play-v0; HANDOVER=(--handover_s 5.0 --approach_q $TREE_HOVER $TREE_HANDOVER $TREE_HANDOVER --approach_s 3.0 1.5 0.5 1.0 --fresh_handover) ;;
   *) echo "TASK must be slide, lift, board or tree, got '$TASK'" >&2; exit 2 ;;
 esac
-BUNDLE="$TO_RIG/$NAME"
+case "$NAME" in */*|.|..) echo "NAME must be a bundle name" >&2; exit 2 ;; esac
+mkdir -p "$TO_RIG"
+DEST="$TO_RIG/$NAME"
+BUNDLE=$(mktemp -d "$TO_RIG/.rig-check.XXXXXXXX")
+trap 'if [ -d "$BUNDLE" ]; then echo "Incomplete export in $BUNDLE" >&2; fi' EXIT
 LOG="$OUT_DIR/${NAME}_export.log"
-echo "== export $STUDENT_RUN/$CKPT -> $BUNDLE"
+echo "== export $STUDENT_RUN/$CKPT -> $DEST"
 "$VIRTUAL_ENV/bin/python" scripts/probes/export_vision_student.py --rig_standard --task "$TASK_ID" --load_run "$STUDENT_RUN" --checkpoint "$CKPT" --out "$BUNDLE" --solver "$SOLVER" --num_envs "${EXPORT_ENVS:-64}" --steps "${STEPS:-480}" "${HANDOVER[@]}" physics=newton < /dev/null > "$LOG" 2>&1 || { grep -a "\[export\]" "$LOG" | tail -6; echo "   export failed, see $LOG" >&2; exit 1; }
 grep -a "\[export\]" "$LOG" | tail -6
 echo "== from home with the bundle's runtime acting"
 STUDENT=1 BUNDLE="$BUNDLE" STARTS=home TAG_SUFFIX="_runtime" TASK="$TASK" CKPT="logs/rsl_rl/trossen_mug_lift/$STUDENT_RUN/$CKPT" SOLVER="$SOLVER" OUT_DIR="$OUT_DIR" scripts/experiments/trossen_rig_standard_eval.sh
+REPORT="$OUT_DIR/${STUDENT_RUN}_${CKPT%.pt}_runtime_home.json"
+"$VIRTUAL_ENV/bin/python" - "$REPORT" "$BUNDLE" "$DEST" "$S2R_RIG_PROFILE" <<'EOF'
+import json
+import sys
+from pathlib import Path
+
+report, staging, final, profile = sys.argv[1:]
+result = json.loads(Path(report).read_text())
+if result["runtime_bundle"]["bundle"] != staging:
+    raise SystemExit("Wrong evaluation output for this bundle")
+if profile == "slow":
+    spec_path = Path(staging) / "spec.json"
+    spec = json.loads(spec_path.read_text())
+    spec["home_check"] = {
+        "success_at_end": result["success_at_end"],
+        "worlds": result.get("worlds", result.get("num_envs")),
+        "motion": result["motion"],
+    }
+    if not result["success_at_end"]:
+        raise SystemExit("No world sustained success from home. See the evaluation log.")
+    spec_path.write_text(json.dumps(spec, indent=1) + "\n")
+result["runtime_bundle"]["bundle"] = final
+Path(report).write_text(json.dumps(result, indent=1) + "\n")
+EOF
+PREVIOUS=""
+if [ -e "$DEST" ]; then
+  if [ ! -d "$DEST" ] || [ ! -f "$DEST/spec.json" ]; then
+    echo "Refusing to replace unrelated path $DEST" >&2; exit 2
+  fi
+  PREVIOUS=$(mktemp -d "$TO_RIG/.previous.XXXXXXXX")
+  mv -T -- "$DEST" "$PREVIOUS/bundle"
+  echo "== previous bundle retained in $PREVIOUS/bundle"
+fi
+if ! mv -T -- "$BUNDLE" "$DEST"; then
+  if [ -n "${PREVIOUS:-}" ]; then mv -T -- "$PREVIOUS/bundle" "$DEST"; fi
+  exit 1
+fi
+echo "== checked bundle $DEST"

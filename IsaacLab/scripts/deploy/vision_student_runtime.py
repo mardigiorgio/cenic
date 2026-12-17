@@ -94,9 +94,10 @@ class VisionStudentRuntime:
         if bool(profile) != profiled:
             raise ValueError("Bundle and caller disagree on command shaping. A profiled runtime supplies final arm setpoints.")
         if profiled:
+            self.spec["actions"] = profile["actions"]
             if profile["version"] != "discrete_brake_v1" or self.spec["deploy"]["command_source"] != "runtime":
                 raise ValueError("Unsupported command profile")
-            if not _export_check and not self.spec.get("contract_check", {}).get("pass"):
+            if not _export_check and self.spec.get("contract_check", {}).get("pass") is not True:
                 raise ValueError("Incomplete or failed export check")
             if not (np.isclose(profile["period_s"], 1 / 30) and np.isclose(self.spec["control_hz"], 30)
                     and 0 < profile["vel_cap_rad_s"] <= 0.5 and 0 < profile["acc_cap_rad_s2"] <= 1.0
@@ -314,6 +315,9 @@ class VisionStudentRuntime:
             if self._first_command:
                 self._profile.reset(q)
                 self._first_command = False
+            grip = out["gripper_targets"]
+            if grip.shape != (2,) or np.any(grip < 0.0) or np.any(grip > np.float32(0.044)):
+                raise ValueError("Invalid gripper carriage command")
             out["arm_goal"] = out["arm_targets"]
             out["arm_targets"] = self._profile.step(out["arm_goal"], q)
             self._faulted = False

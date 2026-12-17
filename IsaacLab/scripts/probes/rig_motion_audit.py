@@ -16,6 +16,9 @@ class MotionAudit:
             return
         self.dt = float(env.step_dt)
         self._limit = arm._limit_command
+        self._apply = arm.apply_actions
+        self._above_speed = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+        self._qd = None
         self._sample = None
         self._prev = self._move = None
         self._peak = torch.zeros(6, device=env.device)
@@ -25,11 +28,19 @@ class MotionAudit:
         def capture(goal):
             cmd = self._limit(goal)
             q = arm._asset.data.joint_pos.torch[:, arm._joint_ids]
-            qd = arm._asset.data.joint_vel.torch[:, arm._joint_ids]
-            self._sample = (cmd.clone(), q.clone(), qd.clone(), arm._cmd_fault.clone())
+            self._qd = arm._asset.data.joint_vel.torch[:, arm._joint_ids].abs()
+            self._sample = (cmd.clone(), q.clone(), arm._cmd_fault.clone())
             return cmd
 
+        def sample_velocity():
+            # Read at each available physics apply, including between policy ticks
+            # when the backend exposes the substeps.
+            qd = arm._asset.data.joint_vel.torch[:, arm._joint_ids]
+            self._qd = torch.maximum(self._qd, qd.abs())
+            self._apply()
+
         arm._limit_command = capture
+        arm.apply_actions = sample_velocity
 
     @torch.no_grad()
     def observe(self, alive, targets=None):
@@ -37,7 +48,9 @@ class MotionAudit:
             return
         if self._sample is None:
             raise RuntimeError("The arm limiter was skipped")
-        cmd, q, qd, fault = self._sample
+        cmd, q, fault = self._sample
+        qd = self._qd
+        self._above_speed |= alive.bool() & (qd > self.arm.cfg.cmd_vel_cap).any(dim=1)
         self._sample = None
         if self._prev is None:
             self._prev, self._move = q, torch.zeros_like(q)
@@ -66,6 +79,7 @@ class MotionAudit:
         if not self.enabled:
             return {"profile": "legacy"}
         self.arm._limit_command = self._limit
+        self.arm.apply_actions = self._apply
         cfg = self.arm.cfg
         speed, accel, lead, measured, error, fault = self._peak.tolist()
         result = {
@@ -73,7 +87,8 @@ class MotionAudit:
             "max_command_rad_s": speed,
             "max_command_rad_s2": accel,
             "max_lead_rad": lead,
-            "max_measured_joint_rad_s": measured,
+            "max_sampled_joint_rad_s": measured,
+            "worlds_with_joint_speed_over_command_cap": int(self._above_speed.sum()),
             "max_runtime_error_rad": error if self._checked else None,
             "command_fault": bool(fault),
         }

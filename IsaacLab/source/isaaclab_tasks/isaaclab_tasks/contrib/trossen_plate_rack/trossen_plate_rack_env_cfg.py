@@ -546,6 +546,10 @@ class TrossenBoardPickEnvCfg(TrossenPlatePickEnvCfg):
         self.episode_length_s = 18.0 if os.environ.get("S2R_RIG_PROFILE") == "slow" else 14.0
         # The rig-standard reward, whole: nothing inherited from the plate's.
         self.rewards = BoardRewardsCfg()
+        slow = os.environ.get("S2R_RIG_PROFILE") == "slow"
+        if slow:
+            self.rewards.grasp.func = std.held_at_goal
+        success = "reward:grasp._stable" if slow else "command:object_pose"
         self.terminations.rack_toppled = DoneTerm(
             func=std.free_body_moved,
             params={"asset_name": "rack", "max_tilt": RACK_TOPPLE_TILT_RAD, "max_shift": RACK_TOPPLE_SHIFT_M},
@@ -567,6 +571,7 @@ class TrossenBoardPickEnvCfg(TrossenPlatePickEnvCfg):
                         "end_weight": -1e-1,
                         "success_threshold": 0.25,
                         "ramp_steps": 4800,
+                        "success_source": success,
                     },
                 ),
             )
@@ -591,7 +596,7 @@ class TrossenBoardPickEnvCfg(TrossenPlatePickEnvCfg):
         )
         self.curriculum.grow_approach = CurrTerm(
             func=std.success_gated_reverse_curriculum,
-            params={"event_name": "reset_arm_grasp_bank", "success_source": "command:object_pose"},
+            params={"event_name": "reset_arm_grasp_bank", "success_source": success},
         )
         # The start events anchor the arm's targets at each start pose; the policy sees the anchor (last, so the
         # other terms keep their places).
@@ -634,7 +639,7 @@ class TrossenBoardPickEnvCfg(TrossenPlatePickEnvCfg):
         # the task's own success rate: the episodes that started at the pre-grasp or at home, not the near-goal ones
         self.curriculum.task_success = CurrTerm(
             func=std.start_filtered_success_rate,
-            params={"success_source": "command:object_pose", "exclude_started": "_held_started"},
+            params={"success_source": success, "exclude_started": "_held_started"},
         )
         # The rig standard (RIG_STANDARD.md): the identified plant on both action terms, the command limiter from
         # S2R_CMD_VEL_CAP / S2R_CMD_ACC_CAP, goal time 3, the controller's factory velocity limits. The shared

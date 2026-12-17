@@ -21,26 +21,42 @@ def motion_contract(cfg):
         raise ValueError("The rig profile requires absolute arm targets without a simulation-only speed zone")
     if not getattr(cfg.terminations, "command_fault", None):
         raise ValueError("Missing command fault termination")
-    for action in (arm, cfg.actions.gripper_action):
+    grip = cfg.actions.gripper_action
+    if not (grip.clip and set(grip.clip) == {".*"} and tuple(grip.clip[".*"]) == (0.0, 0.044)
+            and not grip.relative_step and not grip.plan_from_measured):
+        raise ValueError("Expected the rig gripper's absolute targets and 0 to 44 mm carriage limits")
+    if not grip.delay_velocity:
+        raise ValueError("The gripper position and velocity must have the same delay")
+    for action in (arm, grip):
         lo, hi = action.goal_time_periods
-        if not 0 < lo <= 3 <= hi:
+        if not (math.isfinite(lo) and math.isfinite(hi) and 0 < lo <= 3 <= hi):
             raise ValueError("The controller's three-period plan must be in the training range")
     return {
         "version": "discrete_brake_v1",
         "period_s": dt,
+        "physics_dt": cfg.sim.dt,
+        "decimation": cfg.decimation,
         "vel_cap_rad_s": arm.cmd_vel_cap,
         "acc_cap_rad_s2": arm.cmd_acc_cap,
         "lead_rad": arm.cmd_lead,
         "goal_time_periods": 3,
         "arm_scale": arm.scale,
         "arm_clip": arm.clip,
-        "binary_gripper": cfg.actions.gripper_action.binary,
+        "gripper_scale": grip.scale,
+        "gripper_clip": grip.clip,
+        "gripper_positions": [grip.binary_close, grip.binary_open] if grip.binary else None,
+        "binary_gripper": grip.binary,
+        "gripper_latch": [grip.binary_latch_close, grip.binary_latch] if grip.binary else None,
     }
 
 
 def check_training_motion(cfg, checkpoint):
     """A checkpoint trained with a different limiter cannot be fixed by slowing it at export."""
     path = Path(checkpoint).parent / "rig_motion.json"
+    if not getattr(cfg.actions.arm_action, "cmd_brake", False):
+        if path.is_file():
+            raise ValueError(f"Refusing to remove braking from a checkpoint trained with {path}")
+        return
     if not path.is_file():
         raise ValueError(f"No slow training profile at {path}. Use a teacher trained from scratch with the rig launcher.")
     if json.loads(path.read_text()) != json.loads(json.dumps(motion_contract(cfg))):

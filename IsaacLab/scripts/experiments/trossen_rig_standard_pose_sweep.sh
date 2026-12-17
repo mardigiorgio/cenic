@@ -114,13 +114,13 @@ for path in paths:
     obj, goal = feed.get("object", {}), feed.get("goal")
     if task == "tree":
         row = r["levels"]["pre-grasp"]
-        done, of = row["hung"], row["worlds"]
+        done, of = row.get("success_at_end", row["hung"]), row["worlds"]
         ended = {k: v for k, v in row["not_hung"].items() if v}
     else:
-        done = sum(v[0] for v in r["success_latched"].values())
+        done = r.get("success_at_end", sum(v[0] for v in r["success_latched"].values()))
         of = sum(v[1] for v in r["success_latched"].values())
         ended = {k: v["worlds"] for k, v in r["ended_early"].items() if v["worlds"]}
-    line = f"{os.path.basename(path)[:-5]:32s} {done:4d} of {of}  failed by {ended}"
+    line = f"{os.path.basename(path)[:-5]:32s} {done:4d} of {of}  earlier failures {ended}"
     line += f"  | object error {1000 * obj.get('delivered_position_error_mean_m', 0):.1f} mm"
     line += f" {obj.get('delivered_rotation_error_mean_rad', 0):.3f} rad"
     if goal:
