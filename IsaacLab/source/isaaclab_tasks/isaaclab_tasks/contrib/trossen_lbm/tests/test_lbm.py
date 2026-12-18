@@ -335,3 +335,13 @@ def test_rack_and_transfer_share_the_oxo_mesh():
     assert held[-1]["pose"]["follower_left_left_carriage_joint"] == 0.044
     assert held[-1]["object_pose"][2] == pytest.approx(rack.BOARD_SPAWN[2] - 0.001, abs=0.0001)
     assert held[0]["pose"]["follower_left_left_carriage_joint"] == pytest.approx(oxo.THICKNESS / 2, abs=0.00025)
+
+
+def test_fruit_rewards_shallow_insertion_over_edge_pushing():
+    outward = torch.tensor([[0.0, 1.0, 0.0]]).repeat(3, 1)
+    forward = torch.tensor([[0.0, -1.0, 0.0], [0.0, -0.8, -0.6], [0.0, -1.0, 0.0]])
+    here = torch.tensor([[0.112, 0, -0.026], [0.112, 0, -0.026], [0.131, 0, -0.026]])
+    access, insertion, under = fruit.edge_access(here, forward, outward)
+    assert insertion[0] > 2 * insertion[1:].amax()
+    assert access[0] > 2 * access[1]
+    assert under.tolist() == [True, True, False]
