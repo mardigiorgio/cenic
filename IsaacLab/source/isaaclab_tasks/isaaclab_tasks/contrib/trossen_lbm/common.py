@@ -37,6 +37,27 @@ class HomeEvents:
     reset_all = EventTermCfg(func=mdp.reset_scene_to_default, mode="reset")
 
 
+def video_colors(env, env_ids):
+    """Copy USD colors onto Newton's generated visual copies for the recording.
+
+    The convex hull importer gives each copy a different palette color. Only
+    the viewer buffer is changed. Collision geometry and materials stay intact.
+    """
+    from isaaclab_newton.physics import NewtonManager
+
+    model = NewtonManager.get_model()
+    colors = model.shape_color.numpy().copy()
+    visible = {label: i for i, label in enumerate(model.shape_label) if "/env_0/" in label}
+    for label, i in visible.items():
+        if "/MugTree/" in label:
+            colors[i] = (0.55, 0.34, 0.19)
+        elif "/Cup/" in label or "/Receiver/" in label or ("/Object/" in label and "tree" in env.scene.rigid_objects):
+            colors[i] = (0.84, 0.86, 0.90)
+        elif "/collisions_" in label and label.endswith("_visual"):
+            colors[i] = colors[visible.get(label.removesuffix("_visual"), i)]
+    model.shape_color.assign(colors)
+
+
 def setup(cfg, seconds, eye, lookat):
     if not cfg.actions.arm_action.cmd_brake or not cfg.actions.gripper_action.binary:
         raise ValueError("Source scripts/experiments/trossen_rig_profile.sh with S2R_RIG_PROFILE=slow")
@@ -55,6 +76,8 @@ def setup(cfg, seconds, eye, lookat):
     cfg.sim.dt = 1 / (30 * k)
     cfg.decimation = cfg.sim.render_interval = k
     apply_dev_video_camera(cfg, eye=eye, lookat=lookat)
+    if os.getenv("S2R_DEV_VIDEO") == "1":
+        cfg.events.video_colors = EventTermCfg(func=video_colors, mode="startup")
 
 
 def item(template, path, name, pos, rot=IDENTITY):
