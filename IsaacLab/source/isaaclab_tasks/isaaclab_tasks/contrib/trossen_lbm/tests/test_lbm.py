@@ -207,3 +207,20 @@ def test_fruit_requires_rolling_and_rejects_direct_contact(monkeypatch):
     env.scene["apple1"].data.root_pos_w.torch[:, 0] = 0.3
     term(env)
     assert not term.sample[:, -1].any()
+
+
+def test_only_straddling_pads_get_the_full_handle_bonus():
+    centres = torch.zeros(4, 3)
+    direction = torch.tensor([[0.0, 0.0, 1.0]]).repeat(4, 1)
+    pts = torch.tensor(
+        [
+            [[0.021, 0, 0], [-0.021, 0, 0]],
+            [[0.001, 0, 0], [-0.001, 0, 0]],
+            [[0.045, 0, 0], [0.003, 0, 0]],
+            [[0, 0, 0.021], [0, 0, -0.021]],
+        ]
+    )
+    distance, score, between = utensils.handle_alignment(pts, centres, direction)
+    assert distance[0] == distance[1] == 0
+    assert score[0] > score[1:].max()
+    assert between.tolist() == [1, 0, 0, 0]

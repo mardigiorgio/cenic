@@ -26,6 +26,24 @@ def standing_tool(side):
     return pos, (0, y, 0, w) if side < 0 else (-y, 0, w, 0)
 
 
+def handle_alignment(points, origin, direction):
+    """Distance and opposed pad clearance around the exposed handle segment."""
+    middle = points.mean(dim=1)
+    along = ((middle - origin) * direction).sum(dim=1).clamp(-0.022, 0.025)
+    delta = origin + along[:, None] * direction - middle
+    distance = norm(delta)
+    normal = jaw(points)
+    transverse = 1 - (normal * direction).sum(dim=1).square()
+    across = (delta * normal).sum(dim=1).abs()
+    # Two closed fingers beside the handle are about as close as two open
+    # fingers around it. Only the latter leave space for the handle to enter.
+    half_width = 0.5 * norm(points[:, 0] - points[:, 1])
+    room = ((half_width - across - 0.003) / 0.010).clamp(0, 1)
+    centered = torch.exp(-distance / 0.032) * transverse * room
+    broad = 14 * torch.exp(-distance / 0.24) + 10 * torch.exp(-distance / 0.06) * transverse
+    return distance, broad + 22 * centered, centered
+
+
 def tool_obs(env):
     points = pads(env)
     cup, cq = pose(env, "cup")
@@ -65,6 +83,8 @@ class SortReward(EpisodeTerm):
         "spoon_above",
         "spoon_released",
         "spoon_sorted",
+        "fork_aligned",
+        "spoon_aligned",
         "one_sorted",
         "cup_tipped",
         "both_in",
@@ -77,15 +97,12 @@ class SortReward(EpisodeTerm):
         direction = axis(q, 0)
         head = p - 0.149 * direction
         centre = p - 0.05 * direction
-        middle = points.mean(dim=1)
-        # Distance to an exposed section of the handle. Axial grasps slip off the end.
-        along = ((middle - p) * direction).sum(dim=1).clamp(-0.027, 0.032)
-        distance = norm(p + along[:, None] * direction - middle)
-        transverse = 1 - (jaw(points) * direction).sum(dim=1).square()
-        reach = 14 * torch.exp(-distance / 0.22) + 13 * torch.exp(-distance / 0.04) * transverse
+        distance, reach, between = handle_alignment(points, p, direction)
+        lined_up = self.latch(kind + "_aligned", (between > 0.40) & valid)
         clamped = clamp(env, contact, points) & (distance < 0.048)
         grasped = self.latch(kind + "_grasp", clamped)
-        lifted = ((head[:, 2] - cup[:, 2] - 0.014) / 0.111).clamp(0, 1)
+        cup_base = torch.maximum(cup[:, 2], env.scene.env_origins[:, 2] + TABLE)
+        lifted = ((head[:, 2] - cup_base - 0.014) / 0.111).clamp(0, 1)
         cleared = self.latch(kind + "_clear", clamped & (lifted >= 1))
         delta = local(env, target, centre)
         lateral = norm(delta[:, :2])
@@ -118,15 +135,15 @@ class SortReward(EpisodeTerm):
         gain = carry - previous
         previous.copy_(carry)
         gain += self.peak(kind + "_reach", reach * ~cleared)
-        gain += 14 * self.peak(kind + "_pinch", clamped.float())
-        gain += 14 * self.peak(kind + "_extract", clamped * lifted)
+        gain += 22 * self.peak(kind + "_pinch", clamped.float())
+        gain += 20 * self.peak(kind + "_extract", clamped * lifted)
         gain += 18 * self.peak(kind + "_aim", clamped * transfer * place / 72)
         # Release is chosen by the policy. Pay for progressing through the
         # latch's dead band only over a bin that can actually catch this tool.
         ready = above & (lateral < 0.055) & (alignment > 0.65) & (bottom < 0.12)
         gain += 24 * self.peak(kind + "_let_go", release_quality(env, free) * ready)
         gain += 85 * self.peak(kind + "_settle", (count / 12).clamp_max(1))
-        return gain, (grasped, cleared, above, released, sorted_now)
+        return gain, (grasped, cleared, above, released, sorted_now), lined_up
 
     def __call__(self, env):
         points = pads(env)
@@ -134,8 +151,8 @@ class SortReward(EpisodeTerm):
         tipped = self.latch("tipped", axis(q)[:, 2] < 0.6)
         standing = (axis(q)[:, 2] > 0.96) & (speed(env, "cup") < 0.05)
         valid = ~env.reset_terminated
-        fork, f = self.score(env, points, *TOOLS[0], cup, valid)
-        spoon, s = self.score(env, points, *TOOLS[1], cup, valid)
+        fork, f, fork_aligned = self.score(env, points, *TOOLS[0], cup, valid)
+        spoon, s, spoon_aligned = self.score(env, points, *TOOLS[1], cup, valid)
         both = f[-1] & s[-1]
         released = ~env.action_manager.get_term("gripper_action")._closed[:, 0]
         clear = (
@@ -145,7 +162,7 @@ class SortReward(EpisodeTerm):
             > 0.065
         )
         complete = self.consecutive("both", both & standing & released & clear & valid) >= 18
-        self.record(*f, *s, f[-1] | s[-1], tipped, both, complete)
+        self.record(*f, *s, fork_aligned, spoon_aligned, f[-1] | s[-1], tipped, both, complete)
         gain = fork + spoon + 150 * self.peak("done", complete.float()) - 8 * self.peak("fall", tipped.float())
         return safe(gain) / env.step_dt + 16 * complete
 

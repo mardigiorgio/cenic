@@ -7,7 +7,6 @@ export PATH="$VIRTUAL_ENV/bin:$PATH"
 export PYTHONPATH="$(printf '%s:' "$PWD"/source/*/)$PWD/../newton-adaptive:$PWD/../icf_warp_adaptive:$PWD/../sap_warp${PYTHONPATH:+:$PYTHONPATH}"
 export OMNI_KIT_ACCEPT_EULA=YES TROSSEN_RAILS=1 PXR_WORK_THREAD_LIMIT=1 ICF_MAX_RIGID_CONTACT=1024
 export S2R_RIG_PROFILE=slow S2R_HANG_DISCOVERY=1 S2R_HANG_HELD_FRACTION=0
-export S2R_MEAN_ACTION_ENVS=1 S2R_DEV_VIDEO=1
 source scripts/experiments/trossen_rig_profile.sh
 case "${TASK:?choose TASK=pour, sort or fruit}" in
   pour) task=PourHang; frames=960 ;;
@@ -15,10 +14,29 @@ case "${TASK:?choose TASK=pour, sort or fruit}" in
   fruit) task=FruitTransfer; frames=600 ;;
   *) echo "unknown TASK=$TASK" >&2; exit 2 ;;
 esac
-export RSL_STD_CEILING_SCHEDULE="${RSL_STD_CEILING_SCHEDULE:-0.30@450,0.16@800,0.08@1400}"
-export LBM_SUBSTEPS="${LBM_SUBSTEPS:-15}"
 solver=${SOLVER:-icf}
 seed=${SEED:-42}
+if [[ "${1:-}" == eval || "${1:-}" == settle ]]; then
+    mode=$1
+    shift
+    unset S2R_MEAN_ACTION_ENVS S2R_DEV_VIDEO S2R_DEV_VIDEO_NUM_ENVS
+    args=(--settle)
+    if [[ "$mode" == eval ]]; then
+        args=(--checkpoint "${CKPT:?set CKPT to a trained model_N.pt file}")
+    fi
+    if [[ -n "${LBM_SUBSTEPS:-}" ]]; then
+        args+=(--substeps "$LBM_SUBSTEPS")
+    fi
+    exec ./isaaclab.sh -p scripts/probes/probe_lbm_policy.py --task "IsaacContrib-${task}-Trossen-v0" \
+        --num_envs "${NUM_ENVS:-128}" --solver "$solver" --seed "$seed" physics=newton "${args[@]}" "$@"
+fi
+if [[ -n "${CKPT:-}" || -n "${RESUME_RUN:-}" ]]; then
+    echo "Training starts from scratch. Use the eval subcommand with CKPT to inspect a policy." >&2
+    exit 2
+fi
+export S2R_MEAN_ACTION_ENVS=1 S2R_DEV_VIDEO=1
+export RSL_STD_CEILING_SCHEDULE="${RSL_STD_CEILING_SCHEDULE:-0.30@450,0.16@800,0.08@1400}"
+export LBM_SUBSTEPS="${LBM_SUBSTEPS:-15}"
 worlds=${NUM_ENVS:-4096}
 iters=${ITERS:-2400}
 name="lbm-${TASK}-${solver}-k${LBM_SUBSTEPS}${RUN_SUFFIX:-}-s${seed}"

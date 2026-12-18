@@ -8,6 +8,7 @@ controller, delay in seconds, materials, solver and initial placement.
 
 import argparse
 import json
+import math
 import os
 import sys
 import time
@@ -25,6 +26,8 @@ parser.add_argument("--trace", type=Path, help="Save scene poses and actions in 
 parser.add_argument("--trace_worlds", type=int, default=8)
 parser.add_argument("--sample", action="store_true", help="Sample the saved PPO distribution for diagnostics")
 parser.add_argument("--output", type=Path, required=True)
+parser.add_argument("--video", action="store_true", help="Record world zero alongside the JSON report")
+parser.add_argument("--wandb_project", help="Optionally log this evaluation and its video as a separate W&B run")
 parser.add_argument("--seconds", type=float, help="Short diagnostic horizon, never reported as a full success")
 source = parser.add_mutually_exclusive_group(required=True)
 source.add_argument("--checkpoint", type=Path)
@@ -35,11 +38,46 @@ import isaaclab_tasks  # noqa: E402,F401
 from isaaclab_tasks.utils import setup_preset_cli  # noqa: E402
 
 args, hydra_args = setup_preset_cli(parser)
+if args.num_envs < 1 or args.trace_worlds < 1:
+    parser.error("Use a positive number of worlds")
+if args.seconds is not None and not (math.isfinite(args.seconds) and args.seconds > 0):
+    parser.error("--seconds must be a positive duration")
+if args.wandb_project and not (args.video and args.checkpoint):
+    parser.error("--wandb_project requires --checkpoint and --video")
+if args.video:
+    os.environ["S2R_DEV_VIDEO"] = "1"
+    os.environ["S2R_DEV_VIDEO_NUM_ENVS"] = str(args.num_envs)
+    args.visualizer = ["newton"]
 if args.sample and not args.checkpoint:
     parser.error("--sample requires --checkpoint")
 if args.sample:
     os.environ["S2R_MEAN_ACTION_ENVS"] = "0"
 sys.argv = [sys.argv[0]] + hydra_args
+
+
+def log_video(report, path):
+    """Keep fixed-policy evaluation separate from changing-policy training clips."""
+    import wandb
+
+    variant = "sample" if args.sample else "mean"
+    k = report["motion"]["decimation"]
+    name = f"{args.task.split('-')[1]}-{args.checkpoint.stem}-{variant}-{args.solver}-k{k}"
+    with wandb.init(
+        project=args.wandb_project,
+        job_type="evaluation",
+        name=name,
+        config={
+            key: report[key] for key in ("task", "checkpoint", "seed", "solver", "motion", "worlds", "sampled", "steps")
+        },
+    ) as run:
+        logged = {"video": wandb.Video(str(path), format="mp4", caption=name)}
+        logged.update({f"Metrics/{key}": value for key, value in report["metrics"].items()})
+        logged.update(
+            {key: report[key] for key in ("successes", "success_rate", "faults", "full_episode") if key in report}
+        )
+        logged["motion_audit_passed"] = report["motion_audit"]["passed"]
+        run.log(logged)
+        return run.url
 
 
 def main():
@@ -72,6 +110,14 @@ def main():
         cfg.sim.dt = 1 / (30 * args.substeps)
         cfg.sim.render_interval = cfg.decimation = args.substeps
     motion = motion_contract(cfg)
+    frames = math.ceil(cfg.episode_length_s / (cfg.sim.dt * cfg.decimation))
+    if args.seconds:
+        frames = min(frames, max(1, round(args.seconds / (cfg.sim.dt * cfg.decimation))))
+    if args.video:
+        from isaaclab.envs.utils.video_recorder_cfg import VideoRecorderCfg
+
+        clip_dir = args.output.with_suffix(".video")
+        cfg.video_recorders = [VideoRecorderCfg(output_dir=str(clip_dir), video_length=frames)]
     with launch_simulation(cfg, args):
         apply_solver_choice(cfg, args.solver)
         env = gym.make(args.task, cfg=cfg)
@@ -90,10 +136,10 @@ def main():
 
                 def policy(obs):
                     return idle
+
             n = args.num_envs
-            steps = u.max_episode_length
-            if args.seconds:
-                steps = min(steps, max(1, round(args.seconds / u.step_dt)))
+            steps = frames
+            torch.manual_seed(args.seed)
             full = steps == u.max_episode_length
             obs = vec.get_observations()
             audit = MotionAudit(u)
@@ -102,6 +148,7 @@ def main():
             term = u.reward_manager.get_term_cfg("lifted" if is_pour else "task").func
             samples = torch.zeros_like(term.sample[:, 1:])
             success = torch.zeros_like(alive)
+            hang_final = torch.zeros(n, 10, dtype=torch.bool, device=dev) if is_pour else None
             faults = torch.zeros_like(alive)
             joint_ids = u.action_manager.get_term("arm_action")._joint_ids
             start = {k: obj.data.root_pos_w.torch.clone() for k, obj in u.scene.rigid_objects.items()}
@@ -160,7 +207,9 @@ def main():
                     samples[alive] = readings[alive]
                     if is_pour:
                         hang = u.reward_manager.get_term_cfg("hung").func
-                        achieved = torch.where(done, hang.finished[:, 4], hang._stable)
+                        seen = torch.where(done[:, None], hang.finished, hang._episode)
+                        hang_final[alive] = seen[alive]
+                        achieved = seen[:, 4]
                     else:
                         achieved = readings[:, term.names.index("success_rate")] > 0.5
                     success[alive] = achieved[alive]
@@ -171,6 +220,21 @@ def main():
             torch.cuda.synchronize()
             seconds = time.perf_counter() - t0
             metrics = dict(zip(term.names, samples.float().mean(dim=0).tolist(), strict=True))
+            if is_pour:
+                for i, name in enumerate(
+                    (
+                        "thread_attempt",
+                        "thread_then_topple",
+                        "hang_success",
+                        "hung_and_home",
+                        "tree_limit_exceeded",
+                        "tree_recovered",
+                        "tilt_limit_after_entry",
+                        "slide_limit_after_entry",
+                    ),
+                    2,
+                ):
+                    metrics[name] = float(hang_final[:, i].float().mean())
             # A failed motion audit still needs its trace for diagnosis. Preserve
             # the failure exit after saving the data and flag the entire batch.
             violation = None
@@ -209,6 +273,13 @@ def main():
                     names=np.array(term.names),
                     final=samples.cpu().numpy(),
                 )
+            if args.video:
+                clip = clip_dir / "clip_0000.mp4"
+                if not clip.is_file() or not clip.stat().st_size:
+                    raise RuntimeError(f"Missing video at {clip}")
+                report["video"] = str(clip)
+                if args.wandb_project:
+                    report["wandb"] = log_video(report, clip)
             data = json.dumps(report, indent=2, allow_nan=False)
             args.output.parent.mkdir(parents=True, exist_ok=True)
             args.output.write_text(data + "\n")
