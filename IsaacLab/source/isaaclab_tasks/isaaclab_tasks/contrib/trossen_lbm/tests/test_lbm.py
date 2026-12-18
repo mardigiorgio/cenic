@@ -403,3 +403,29 @@ def test_fork_has_three_open_gaps_between_its_four_tines():
         if previous is not None:
             assert pts[:, 1].min() - previous > 0.0025
         previous = pts[:, 1].max()
+
+
+def test_settling_uses_each_world_own_mean_and_physical_units():
+    import importlib.util
+    from pathlib import Path
+
+    import numpy as np
+
+    root = Path(__file__).resolve().parents[6]
+    spec = importlib.util.spec_from_file_location("settling", root / "scripts/probes/compare_lbm_settling.py")
+    settling = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(settling)
+    states = np.zeros((30, 3, 13))
+    states[:, :, 6] = 1
+    states[:, :, 1] = [0.12, -1.4, 0.5]
+    states[::2, :, 0] = 0.002
+    states[:, :, 7] = 0.012
+    result, _ = settling.residuals(states, [0.045, 0, 0])
+    assert result["speed_mm_s"]["median"] == pytest.approx(12)
+    assert result["position_mm"]["median"] == pytest.approx(1)
+    # A rotating utensil can have a motionless root and a moving tip.
+    states[:, :, 0] = states[:, :, 7] = 0
+    states[::2, :, 5:7] = [1, 0]
+    result, _ = settling.residuals(states, [0.045, 0, 0])
+    assert result["speed_mm_s"]["max"] == 0
+    assert result["position_mm"]["median"] == pytest.approx(45)

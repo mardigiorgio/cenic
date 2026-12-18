@@ -51,6 +51,26 @@ unset TASK CKPT NUM_ENVS
 
 The comparison rejects different checkpoint hashes, initial poses, runtime object masses, action modes, seeds and controller settings. Lost and gained counts refer to the same world indices in the first file. The separate fault column covers pairs with a fault in either run. Inspect which event first changes as the step is refined. Check convergence of the fine-step runs and review their motion audits before attributing a difference to integration. Repeated fixed placements measure numerical repeatability. They cannot establish accuracy on hardware or generalization to new placements.
 
+## Passive integration check
+
+Keep both utensils in the mug with the arm parked. Capture every world for six seconds. These trials expose step sensitivity before the actor can amplify a small difference through feedback.
+
+```bash
+export TASK=sort NUM_ENVS=64
+for k in 15 30 60; do
+    SOLVER=icf LBM_SUBSTEPS=$k scripts/experiments/trossen_lbm.sh settle --seconds 6 \
+        --trace_worlds 64 --trace "/tmp/still$k.npz" --output "/tmp/still$k.json"
+done
+for k in 3 15; do
+    SOLVER=icf-adaptive LBM_SUBSTEPS=$k scripts/experiments/trossen_lbm.sh settle --seconds 6 \
+        --trace_worlds 64 --trace "/tmp/stilla$k.npz" --output "/tmp/stilla$k.json"
+done
+../.venv/bin/python scripts/probes/compare_lbm_settling.py /tmp/still{15,30,60,a3,a15}.json --output /tmp/settling.json
+unset TASK NUM_ENVS
+```
+
+The comparison reports root speed and handle or rim motion over the last second at 30 Hz. It computes a separate temporal RMS for each world, then takes the median across worlds. The second table compares mean tip positions for each matched world, then reports the median and 95th percentile. Each handle sample is 45 mm along the utensil’s local X axis, near the end of the plastic grip. Replicas share a placement. None of the solvers is assumed to be ground truth.
+
 ## Fixtures and scoring
 
 Positions below are in metres in the [rig frame](../trossen_mug_lift/REAL_SETUP.md). The left base plate centre is at (−0.020, 0.4575). Positive X points away from the camera masts, positive Y toward the left arm, and the tabletop is at Z = 0.020. All task objects move under physics. A fallen tree, mug or bin does not terminate an episode. Early resets are reserved for robot, command and physics faults.
