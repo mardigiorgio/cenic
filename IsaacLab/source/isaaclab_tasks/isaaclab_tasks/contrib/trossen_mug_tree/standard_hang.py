@@ -40,9 +40,9 @@ from .mdp import (
     branch_frame,
     branch_through_handle,
     handle_crossing,
+    tree_limit_flags,
     tree_moved,
     tree_tilt,
-    tree_toppled,
 )
 
 if TYPE_CHECKING:
@@ -479,6 +479,8 @@ class thread_discovery(ManagerTermBase):
         self.engaged = torch.zeros_like(self._armed)  # unbroken thread since a valid entry
         # Retain these samples across auto-reset for the policy probe.
         self.tree_outside = torch.zeros_like(self._armed)
+        self.tree_leaned = torch.zeros_like(self._armed)
+        self.tree_slid = torch.zeros_like(self._armed)
         self.entered_now = torch.zeros_like(self._armed)
         self.threaded_now = torch.zeros_like(self._armed)
 
@@ -510,8 +512,11 @@ class thread_discovery(ManagerTermBase):
     ):
         tm = env.termination_manager
         if tree_limits is not None:
-            measure = self._limit if shift_from_placement else tree_toppled
-            self.tree_outside[:] = measure(env, **tree_limits)
+            origin = self._limit._p0 if shift_from_placement else None
+            leaned, slid = tree_limit_flags(env, **tree_limits, placement_xy=origin)
+            self.tree_leaned.copy_(leaned)
+            self.tree_slid.copy_(slid)
+            self.tree_outside[:] = leaned | slid
         elif "tree_toppled" in tm.active_terms:
             self.tree_outside[:] = tm.get_term("tree_toppled")
         threaded, station, direction, tip = handle_crossing(env, branch_base_env, branch_axis_env, s_range)
@@ -887,8 +892,9 @@ class hung_released(ManagerTermBase):
         if cfg.params.get("require_entry"):
             # Reset events replace _held_started before reward terms reset. Capture the source and
             # outcomes on the reward step, then keep one finished episode per world for reporting.
-            self._episode = torch.zeros(env.num_envs, 8, dtype=torch.bool, device=env.device)
+            self._episode = torch.zeros(env.num_envs, 10, dtype=torch.bool, device=env.device)
             self.finished = torch.zeros_like(self._episode)
+            self._split_limits = False
 
     def reset(self, env_ids=None):
         if env_ids is None:
@@ -901,11 +907,19 @@ class hung_released(ManagerTermBase):
             groups = torch.stack((seen & ~practice, seen & practice)).float()
             rates = (groups @ self.finished[:, 2:].float()) / groups.sum(dim=1, keepdim=True).clamp_min(1)
             names = (
-                "thread_attempt", "thread_then_topple", "hang_success", "hung_and_home",
-                "tree_limit_exceeded", "tree_recovered",
+                "thread_attempt",
+                "thread_then_topple",  # historical combined flag for existing dashboards
+                "hang_success",
+                "hung_and_home",
+                "tree_limit_exceeded",
+                "tree_recovered",
+                "tilt_limit_after_entry",
+                "slide_limit_after_entry",
             )
             for prefix, values in zip(("", "practice_"), rates.tolist(), strict=True):
                 for name, value in zip(names, values, strict=True):
+                    if name in ("tilt_limit_after_entry", "slide_limit_after_entry") and not self._split_limits:
+                        continue
                     log[f"Metrics/{prefix}{name}"] = value
         else:
             log["Metrics/hang_success"] = float(self._succeeded[env_ids].float().mean())
@@ -965,6 +979,10 @@ class hung_released(ManagerTermBase):
             self._episode[:, 5] = self._home_stable
             self._episode[:, 6] |= progress.tree_outside
             self._episode[:, 7] = self._episode[:, 6] & ~progress.tree_outside & ~env.reset_terminated
+            self._split_limits = progress._limit is not None
+            if self._split_limits:
+                self._episode[:, 8] |= attempted & progress.tree_leaned
+                self._episode[:, 9] |= attempted & progress.tree_slid
         # In discovery mode both hang and home income start after a full continuous hold.
         self._holds = self._stable if require_entry else hung
         return self._holds.float()

@@ -482,6 +482,10 @@ class DiscoveryTest(unittest.TestCase):
         self.assertEqual(log["Metrics/tree_limit_exceeded"], 1.0)
         self.assertEqual(log["Metrics/tree_recovered"], 1.0)
         self.assertEqual(log["Metrics/thread_then_topple"], 1.0)
+        self.assertEqual(log["Metrics/slide_limit_after_entry"], 0.5)
+        self.assertEqual(log["Metrics/tilt_limit_after_entry"], 0.5)
+        self.assertEqual(log["Metrics/practice_slide_limit_after_entry"], 1.0)
+        self.assertEqual(log["Metrics/practice_tilt_limit_after_entry"], 0.0)
         self.assertEqual(log["Metrics/practice_tree_recovered"], 0.0)
 
     def test_new_placement_is_relative_to_each_world_reset(self):

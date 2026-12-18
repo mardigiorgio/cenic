@@ -666,12 +666,20 @@ def tree_tilt(env, tree_name: str = "tree") -> torch.Tensor:
 
 def tree_toppled(env, max_tilt: float = 0.26, max_shift: float = 0.08, tree_name: str = "tree") -> torch.Tensor:
     """The tree tipped past ``max_tilt`` or slid ``max_shift`` from its nominal spot."""
-    from .trossen_mug_tree_env_cfg import TREE_POS
+    leaned, slid = tree_limit_flags(env, max_tilt, max_shift, tree_name)
+    return leaned | slid
 
-    p = env.scene[tree_name].data.root_pos_w.torch - env.scene.env_origins
-    nominal = _geometry_like(TREE_POS[:2], p)
-    shift = torch.linalg.vector_norm(p[:, :2] - nominal, dim=-1)
-    return (tree_tilt(env, tree_name) > max_tilt) | (shift > max_shift)
+
+def tree_limit_flags(env, max_tilt, max_shift, tree_name="tree", placement_xy=None):
+    """Return independent tilt and slide flags. Neither implies the tree has fallen."""
+    xy = env.scene[tree_name].data.root_pos_w.torch[:, :2]
+    if placement_xy is None:
+        from .trossen_mug_tree_env_cfg import TREE_POS
+
+        delta = xy - env.scene.env_origins[:, :2] - _geometry_like(TREE_POS[:2], xy)
+    else:
+        delta = xy - placement_xy
+    return tree_tilt(env, tree_name) > max_tilt, torch.linalg.vector_norm(delta, dim=-1) > max_shift
 
 
 class tree_moved(ManagerTermBase):
@@ -690,8 +698,8 @@ class tree_moved(ManagerTermBase):
         self._p0[env_ids] = self._env.scene[self._tree_name].data.root_pos_w.torch[env_ids, :2]
 
     def __call__(self, env, max_tilt: float = 0.26, max_shift: float = 0.08, tree_name: str = "tree") -> torch.Tensor:
-        shift = torch.linalg.vector_norm(env.scene[tree_name].data.root_pos_w.torch[:, :2] - self._p0, dim=-1)
-        return (tree_tilt(env, tree_name) > max_tilt) | (shift > max_shift)
+        leaned, slid = tree_limit_flags(env, max_tilt, max_shift, tree_name, self._p0)
+        return leaned | slid
 
 
 class mug_down_unhung(ManagerTermBase):

@@ -349,6 +349,10 @@ to complete the task. The training log reports `Metrics/thread_attempt`,
 `Metrics/thread_then_topple`, `Metrics/hang_success` and
 `Metrics/hung_and_home`. The historical `thread_then_topple` metric records
 a limit violation during or after an entry, even if the tree recovers.
+For slow from-home runs, `tilt_limit_after_entry` counts a lean above the
+configured angle and `slide_limit_after_entry` counts a shift beyond the
+distance limit. A single attempt can count toward both. None of these
+measures establishes that the tree fell over.
 `Metrics/tree_limit_exceeded` counts episodes crossing either limit and
 `Metrics/tree_recovered` counts those back inside both limits at the end.
 Both rates use all completed episodes in the start group as the denominator.

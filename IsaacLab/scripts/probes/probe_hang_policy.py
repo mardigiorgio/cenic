@@ -564,6 +564,8 @@ def main() -> int:
         attempted = torch.zeros_like(alive)
         tree_exceeded = torch.zeros_like(alive)
         after_entry = torch.zeros_like(alive)
+        tilt_after_entry = torch.zeros_like(alive)
+        slide_after_entry = torch.zeros_like(alive)
         deep_entry = torch.zeros_like(alive)
         released_on_branch = torch.zeros_like(alive)
         ever = {k: torch.zeros(n, dtype=torch.bool, device=dev) for k in ("held", "lifted", "threaded", "hung")}
@@ -849,6 +851,9 @@ def main() -> int:
                 attempted |= entry.entered_now & alive
                 tree_exceeded |= entry.tree_outside & alive
                 after_entry |= attempted & entry.tree_outside & alive
+                if entry._limit is not None:
+                    tilt_after_entry |= attempted & entry.tree_leaned & alive
+                    slide_after_entry |= attempted & entry.tree_slid & alive
                 ever["threaded"] |= entry.threaded_now & alive
                 if insertion is not None:
                     deep_entry |= live & (insertion._best[:, 1] >= 1.0)
@@ -1200,6 +1205,8 @@ def main() -> int:
                     handle_travel_m=last["handle_travel_m"],
                     closest_tip_m=torch.where(torch.isfinite(last["closest_tip_m"]), last["closest_tip_m"], -1.0),
                 )
+            if discovery and entry._limit is not None:
+                per_env.update(tilt_limit_after_entry=tilt_after_entry, slide_limit_after_entry=slide_after_entry)
             if insertion is not None:
                 per_env.update(deep_entry=deep_entry, released_on_branch=released_on_branch)
             with open(args_cli.per_env_out, "w") as f:
@@ -1263,6 +1270,9 @@ def main() -> int:
             if discovery:
                 row["thread_attempt"] = int((attempted & m).sum())
                 row["thread_then_topple"] = int((after_entry & m).sum())
+                if entry._limit is not None:
+                    row["tilt_limit_after_entry"] = int((tilt_after_entry & m).sum())
+                    row["slide_limit_after_entry"] = int((slide_after_entry & m).sum())
                 row["tree_limit_exceeded"] = int((tree_exceeded & m).sum())
                 row["tree_recovered"] = int((recovered & m).sum())
                 row["stable_hang_at_end"] = int((alive & hung_term._stable & m).sum())
