@@ -8,6 +8,10 @@ export PYTHONPATH="$(printf '%s:' "$PWD"/source/*/)$PWD/../newton-adaptive:$PWD/
 export OMNI_KIT_ACCEPT_EULA=YES TROSSEN_RAILS=1 PXR_WORK_THREAD_LIMIT=1 ICF_MAX_RIGID_CONTACT=1024
 export S2R_RIG_PROFILE=slow S2R_HANG_DISCOVERY=1 S2R_HANG_HELD_FRACTION=0
 source scripts/experiments/trossen_rig_profile.sh
+if [[ "${1:-}" == test ]]; then
+    shift
+    exec ./isaaclab.sh -p -m pytest -q source/isaaclab_tasks/isaaclab_tasks/contrib/trossen_lbm/tests "$@"
+fi
 case "${TASK:?choose TASK=pour, sort or fruit}" in
   pour) task=PourHang; frames=960 ;;
   sort) task=UtensilSort; frames=1200 ;;
@@ -28,7 +32,7 @@ if [[ "${1:-}" == eval || "${1:-}" == settle ]]; then
         args+=(--substeps "$LBM_SUBSTEPS")
     fi
     exec ./isaaclab.sh -p scripts/probes/probe_lbm_policy.py --task "IsaacContrib-${task}-Trossen-v0" \
-        --num_envs "${NUM_ENVS:-128}" --solver "$solver" --seed "$seed" physics=newton "${args[@]}" "$@"
+        --num_envs "${NUM_ENVS:-128}" --solver "$solver" --seed "$seed" physics=newton_mjwarp "${args[@]}" "$@"
 fi
 if [[ -n "${CKPT:-}" || -n "${RESUME_RUN:-}" ]]; then
     echo "Training starts from scratch. Use the eval subcommand with CKPT to inspect a policy." >&2
@@ -50,6 +54,6 @@ export S2R_DEV_VIDEO_NUM_ENVS="$worlds"
 echo "== $name on $(git rev-parse --short HEAD), worlds=$worlds, steps=$iters, video=$frames"
 exec ./isaaclab.sh -p scripts/reinforcement_learning/train.py --rl_library rsl_rl \
     --task "IsaacContrib-${task}-Trossen-v0" --num_envs "$worlds" --seed "$seed" \
-    --max_iterations "$iters" --solver "$solver" physics=newton --run_name "$name" \
+    --max_iterations "$iters" --solver "$solver" physics=newton_mjwarp --run_name "$name" \
     --logger wandb --log_project_name "${WANDB_PROJECT:-hardware-experiments}" \
     --video --video_length "$frames" --video_interval "${VIDEO_INTERVAL:-2400}" --viz newton "$@"

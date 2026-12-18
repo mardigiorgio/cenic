@@ -1,0 +1,71 @@
+# TRI LBM Eval tasks for the Trossen left arm
+
+These are fixed-placement, state-observed simulation tasks. PPO controls all six joints and the latched parallel gripper from the rig home pose through release. Each reset restores the scene from the same initial conditions. The policy gets three observation frames. No demonstration, action override, practice state, vision model or domain randomization is used.
+
+| TASK | Gym ID | Episode | End-of-episode test |
+| --- | --- | --- | --- |
+| `pour` | `IsaacContrib-PourHang-Trossen-v0` | 32 s | The kiwi stays in the upright receiver and the released source hangs stably on the free tree. |
+| `sort` | `IsaacContrib-UtensilSort-Trossen-v0` | 40 s | Both tools were extracted by the gripper, are settled in their assigned bins and the gripper has opened and withdrawn. |
+| `fruit` | `IsaacContrib-FruitTransfer-Trossen-v0` | 20 s | All three fruits rolled off the manipulated board, are settled inside the receiver and the board rests on its support after withdrawal. |
+
+Every ID also has a `-Play-v0` variant with 32 environments. The contact and object state used here require simulation. A real-robot policy would need an appropriate observation front end and separate hardware validation.
+
+## Run
+
+Run from `IsaacLab/` in the configured repository. Pull Git LFS assets first. Use the repository virtual environment, a CUDA GPU and an authenticated W&B session. Each training command starts a new model and logs to `hardware-experiments` with video. Set `WANDB_PROJECT` to choose another project.
+
+```bash
+TASK=pour SMOKE=1 scripts/experiments/trossen_lbm.sh
+TASK=sort scripts/experiments/trossen_lbm.sh
+TASK=fruit scripts/experiments/trossen_lbm.sh
+```
+
+Choose one task per run. `SMOKE=1` uses 64 worlds, two updates and a 24-frame clip. Normal runs accept `NUM_ENVS`, `ITERS`, `SEED`, `RUN_SUFFIX`, `SOLVER`, `LBM_SUBSTEPS` and `VIDEO_INTERVAL` (control steps). The recorded world uses mean actions while the other worlds explore. Training clips can cross a reset or PPO update. Metrics average the latest finished episode per world and can lag a new behavior by one episode. Checkpoints and the motion contract are in `logs/rsl_rl/trossen_lbm/<run>/`.
+
+Use `settle` to inspect an untouched fixture. Use `eval` to measure the saved mean policy for one full episode from home per world. No optimization occurs in either mode.
+
+```bash
+TASK=fruit NUM_ENVS=32 scripts/experiments/trossen_lbm.sh settle --seconds 5 --output /tmp/fixture.json --video
+export CKPT="logs/rsl_rl/trossen_lbm/<run>/model_<iteration>.pt"
+TASK=sort scripts/experiments/trossen_lbm.sh eval --output /tmp/sort.json --trace /tmp/sort.npz --video
+unset CKPT
+```
+
+The JSON contains final counts, task metrics, faults, motion limits and measured peaks. `--seconds` shortens a diagnostic and suppresses the full success result. `--sample` draws actions from the trained distribution. A trace saves per-world outcomes and the first eight worlds' pre-step object poses, velocities, pads, actions and joints. Set `--trace_worlds` to change that count. Quaternions are XYZW. A motion-audit failure exits with an error after saving the diagnostic. `--video` saves an MP4 next to the JSON in a `.video` directory. Add `--wandb_project hardware-experiments` to upload the evaluation and video as a separate run.
+
+## Measure sensitivity to the integration step
+
+The controller period is 1/30 s and the command delay is 1/90 s. The number of physics substeps per control tick must be a positive multiple of three so the delay is represented exactly. The default is 15 (450 Hz). The slow rig limits are 0.5 rad/s, 1 rad/s² and 0.3 rad command lead. These are command limits. The measured joint speeds in contact can differ.
+
+Use one frozen checkpoint with the same seed, scene, world count, action mode and episode duration. Check its training motion contract before changing the physics resolution. The following example uses a checkpoint trained on the default fixed step.
+
+```bash
+export TASK=pour CKPT="logs/rsl_rl/trossen_lbm/<run>/model_<iteration>.pt" NUM_ENVS=128
+LBM_SUBSTEPS=15 scripts/experiments/trossen_lbm.sh eval --output /tmp/k15.json
+LBM_SUBSTEPS=30 scripts/experiments/trossen_lbm.sh eval --output /tmp/k30.json
+LBM_SUBSTEPS=60 scripts/experiments/trossen_lbm.sh eval --output /tmp/k60.json
+SOLVER=icf-adaptive LBM_SUBSTEPS=15 scripts/experiments/trossen_lbm.sh eval --output /tmp/adaptive.json
+unset TASK CKPT NUM_ENVS
+```
+
+Inspect which event first changes as the step is refined. Check convergence of the fine-step runs and review their motion audits before attributing a difference to integration. Repeated fixed placements measure numerical repeatability. They cannot establish accuracy on hardware or generalization to new placements.
+
+## Fixtures and scoring
+
+Positions below are in metres in the [rig frame](../trossen_mug_lift/REAL_SETUP.md). The left base plate centre is at (−0.020, 0.4575). Positive X points away from the camera masts, positive Y toward the left arm, and the tabletop is at Z = 0.020. All task objects move under physics. A fallen tree, mug or bin does not terminate an episode. Early resets are reserved for robot, command and physics faults.
+
+**Pour and Hang.** The white Inomata source at (−0.020, 0.000) has its handle toward −Y. The loose fake ripe kiwi starts inside it. The receiving Inomata mug is at (−0.145, −0.155) with its handle toward +Y. The Dorhors tree at (0.200, −0.200) has the TRI mass. The source must lift with the kiwi aboard. The kiwi must cross the source rim outward under a tilted grasp and then cross the moving receiver rim inward. Table contact and a toppled receiver invalidate the transfer. Nine quiet contact samples are needed in the receiver before the handle can earn branch-entry credit. A valid entry, release, tree support and a continuous one-second hang are required. Check `loaded_lift`, `pad_pressing_kiwi`, `pour_exit`, `rim_entry`, `catch`, `kiwi_retained`, `thread_attempt` and `hang_success`. Returning home is tracked separately by `hung_and_home`.
+
+**Utensil Sorting.** Stand the two Cambridge Jubilee blue-handled tools head down in one Inomata mug at (−0.020, 0.060), fork toward −X and dinner spoon toward +X. Both Amuse large bins have their long axis along Y. The fork belongs in the blue bin at (−0.205, 0.045) and the spoon in the red bin at (0.165, 0.045). Either order is allowed. A tool must be clamped by opposing pad forces and lifted out. A centre point over a bin is insufficient. Every extreme point of its collision geometry must fit inside the tilted walls and below the lip. Each tool needs 12 quiet, supported, released samples followed by 18 samples of simultaneous completion with the cup upright. Check the per-tool metrics, `one_sorted`, `both_in` and `success_rate`.
+
+**Fruit Transfer.** Rest the OXO plastic board at (−0.020, −0.040) with its long edge along X. The red Amuse large support is at (−0.020, −0.050) and the blue receiver at (−0.020, −0.220). Both face up, long sides along X. The board overlaps the receiver's near rim by about 31 mm. Lay a red sweet Crispin apple, a ripe kiwi and a second apple on their sides across the board at Y = −0.052 and X = −0.091, −0.020 and 0.051. The arm must lift the accessible edge. Each fruit needs both travel and rotation toward the outlet near the deck, then a stable landing inside the bin. Direct arm contact with fruit invalidates the episode. Check `board_lift`, `board_tilt`, `direct_touch`, per-fruit roll and containment, `three_in` and `success_rate`.
+
+## Asset provenance and tests
+
+The mugs and tree use the existing Trossen task assets. The additional USDA assets are derived from the [TRI LBM Eval 1.1.0 release](https://github.com/ToyotaResearchInstitute/lbm_eval/releases/tag/1.1.0). The converter verifies the wheel digest, reads SDF inertias and collision geometry, then writes convex parts in the original frames. The fork tines, spoon sections, floor and four bin walls remain separate. Contact geometry is a convex approximation. The two upstream license files are in `assets/`.
+
+```bash
+pkg=source/isaaclab_tasks/isaaclab_tasks/contrib/trossen_lbm
+../.venv/bin/python "$pkg/assets/build.py" /path/to/lbm_eval_models-1.1.0-py3-none-any.whl --output /tmp/lbm-assets
+scripts/experiments/trossen_lbm.sh test
+```
