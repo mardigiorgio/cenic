@@ -175,7 +175,7 @@ independent verification on the rig. These software checks are not a safety syst
   configured target bracket. Insertion guidance projects the branch radius through
   the handle opening. The previous 10 mm lateral plateau could give full alignment
   credit to a branch that would hit the rim. A released mug must actually hang to earn
-  the hang reward. The home potential and curriculum use the current stable hang.
+  the hang reward. Return shaping and the curriculum use the current stable hang.
   `task_done` also requires the arm to remain home.
 - These settings are training hypotheses. The historical results in sections 4 and 5
   predate this profile.
@@ -354,8 +354,24 @@ still end the episode.
 
 The ongoing hang and home rewards start after 30 continuous steps of a
 supported, released, calm hang on an upright tree. They stop if the hang
-breaks. The arm must stay within 0.2 rad of home throughout the last second
-to complete the task. The training log reports `Metrics/thread_attempt`,
+breaks. Slow PPO allocates 60% of the home reward rate to the arm pose
+requested before braking and 40% to the measured pose. The request is
+computed from the action scale and offset. Its score is
+`1 / (1 + (distance_rad / 0.55)^2)`. This gives immediate feedback when
+different requests would cause the same rate-limited motion. The measured
+pose uses a broad 2 rad scale (15%) and a 0.2 rad scale (25%). Separately,
+`home_progress` pays 50 points per radian of new best measured improvement
+from the first stable hang, with a 4 rad cap. Re-entering the stable hang
+cannot earn the same progress again.
+
+Only the measured pose determines completion. The norm of the six arm
+joint errors must stay below 0.2 rad throughout the last second while
+the mug stays hung. `Metrics/home_at_last_step` tests only the final
+sample. `Metrics/home_at_last_step_distance` reports the mean final
+error in radians among stable hangs. Use `Metrics/hung_and_home` and
+the evaluation's `success_at_end` for the full hold.
+
+The training log reports `Metrics/thread_attempt`,
 `Metrics/thread_then_topple`, `Metrics/hang_success` and
 `Metrics/hung_and_home`. The historical `thread_then_topple` metric records
 a limit violation during or after an entry, even if the tree recovers.

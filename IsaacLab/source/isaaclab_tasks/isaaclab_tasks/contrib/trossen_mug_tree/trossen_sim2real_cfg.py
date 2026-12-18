@@ -372,11 +372,9 @@ HANG_MUG_YAW_OFFSET_DEG = float(os.environ.get("S2R_HANG_MUG_YAW_OFFSET_DEG", "1
 # HANG_INCOME on top; the arm back home adds HANG_HOME_INCOME.
 HANG_INCOME = 60.0
 HANG_RELEASED_INCOME = float(os.environ.get("S2R_HANG_RELEASED_INCOME", "40.0"))
-# The arm's return home after the hang: its two kernels together pay HANG_HOME_INCOME at home, and only while the
-# hang stands, so a retreat that knocks the mug off the branch loses this income with the hang's. It is as large as
-# the hung-and-released income: the task ends with the arm home, and an income a fraction of the hang's leaves what
-# the arm does after the release unshaped next to the critic's error. The wide kernel spans the joint distance from
-# the hung pose to home, the narrow one the last half radian.
+# Maximum return-home income per second while the mug stays hung. The home-start
+# teacher divides this between the requested and measured poses. Other profiles
+# retain their two measured-distance kernels.
 # The handover pose of the move from home [rad, arm joints 0..5]: on the vertical of the pre-grasp, the gripper's
 # orientation held, the fingertips above the mug's rim (the lift's depth poses continued upward).
 HANG_HANDOVER_ARM_Q = (0.042, 1.9561, 1.6759, -0.8648, 0.0, -0.043)
@@ -403,8 +401,8 @@ _HANG_SUCCESS_SOURCE = "reward:hung._stable" if _SLOW_RIG else "reward:hung"
 # and nothing in the contact model damps that swing within an episode: the bound admits the swing of a mug that
 # stays on the branch and still rejects one in flight (free fall passes it within one control step).
 HANG_REST_MAX_SPEED = float(os.environ.get("S2R_HANG_REST_MAX_SPEED", "0.25"))
-# The return home's shaping potential: HANG_HOME_POTENTIAL at home, falling linearly to zero at
-# HANG_HOME_POTENTIAL_REACH [rad] from it (0 = no such term).
+# Scale for measured progress over HANG_HOME_POTENTIAL_REACH radians. The home-start
+# teacher scores improvements in the best distance. Other profiles use a potential.
 HANG_HOME_POTENTIAL = float(os.environ.get("S2R_HANG_HOME_POTENTIAL", "200.0"))
 HANG_HOME_POTENTIAL_REACH = 4.0
 # The joint range's ends. A target past the command clip costs HANG_BEYOND_LIMITS_COST per second per rad^2 of excess;
@@ -797,6 +795,22 @@ class TrossenMugHangStdEnvCfg(TrossenMugHangEnvCfg):
             self.rewards.early_termination.params["term_keys"].remove("tree_toppled")
             self.rewards.progress.params.update(
                 tree_limits=limits, shift_from_placement=HANG_TREE_LIMIT_FROM_PLACEMENT, entry_ramp_m=0.006
+            )
+            # The limiter can take many ticks to distinguish two different requests.
+            # Keep the same maximum income and give immediate target feedback only
+            # after a stable hang. Completion still uses the measured six-joint pose.
+            self.rewards.home_coarse.weight = 0.15 * HANG_HOME_INCOME
+            self.rewards.home.weight = 0.25 * HANG_HOME_INCOME
+            self.rewards.home.params.update(std=HANG_HOME_TOL, log_as="home_at_last_step")
+            self.rewards.home_request = RewTerm(
+                func=hang.home_request,
+                params={"success_term": "hung", "action_name": "arm_action", "std": 0.55},
+                weight=0.60 * HANG_HOME_INCOME,
+            )
+            self.rewards.home_progress = RewTerm(
+                func=hang.home_progress,
+                params={"success_term": "hung", "d_max": HANG_HOME_POTENTIAL_REACH},
+                weight=HANG_HOME_POTENTIAL,
             )
             self.rewards.insertion = RewTerm(
                 func=hang.insertion_progress,

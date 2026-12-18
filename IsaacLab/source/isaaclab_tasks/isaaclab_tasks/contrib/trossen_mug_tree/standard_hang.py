@@ -913,6 +913,7 @@ class hung_released(ManagerTermBase):
         self._stable = torch.zeros_like(self._succeeded)
         self._home_stable = torch.zeros_like(self._succeeded)
         self._home_count = torch.zeros_like(self._count)
+        self.home_distance = torch.zeros_like(self._count)
         self._holds = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
         if cfg.params.get("require_entry"):
             # Reset events replace _held_started before reward terms reset. Capture the source and
@@ -953,6 +954,7 @@ class hung_released(ManagerTermBase):
         self._stable[env_ids] = False
         self._home_stable[env_ids] = False
         self._home_count[env_ids] = 0.0
+        self.home_distance[env_ids] = 0.0
         self._holds[env_ids] = False
 
     def __call__(
@@ -991,7 +993,8 @@ class hung_released(ManagerTermBase):
             robot = env.scene[home_cfg.name]
             pos = robot.data.joint_pos.torch[:, home_cfg.joint_ids]
             home = robot.data.default_joint_pos.torch[:, home_cfg.joint_ids]
-            at_home = torch.linalg.vector_norm(pos - home, dim=-1) < home_tol
+            self.home_distance[:] = torch.linalg.vector_norm(pos - home, dim=-1)
+            at_home = self.home_distance < home_tol
             self._home_count = torch.where(hung & at_home, self._home_count + 1.0, 0.0)
             self._home_stable = self._stable & (self._home_count >= hold_steps)
         if require_entry:
@@ -1011,6 +1014,44 @@ class hung_released(ManagerTermBase):
         # In discovery mode both hang and home income start after a full continuous hold.
         self._holds = self._stable if require_entry else hung
         return self._holds.float()
+
+
+def home_request(env, success_term: str, action_name: str, std: float) -> torch.Tensor:
+    """Score the requested arm pose while the mug hangs stably, before braking and actuator lag.
+
+    Many requests produce the same limited move. Give PPO feedback on this step's
+    target in joint coordinates, using the actual action scale and reset offset.
+    This never writes a command or changes the measured home test.
+    """
+    stable = env.reward_manager.get_term_cfg(success_term).func._stable
+    arm = env.action_manager.get_term(action_name)
+    target = arm.raw_actions * arm._scale + arm._offset
+    home = arm._asset.data.default_joint_pos.torch[:, arm._joint_ids]
+    error_sq = ((target - home) / std).square().sum(dim=1)
+    return torch.where(stable & ~env.reset_terminated, _finite(1.0 / (1.0 + error_sq)), 0.0)
+
+
+class home_progress(ManagerTermBase):
+    """Credit new measured reductions in distance after the first stable hang.
+
+    Establish a baseline on that first sample, with no large jump for the
+    transition itself. Losing and regaining support cannot reset the best.
+    """
+
+    def __init__(self, cfg, env):
+        super().__init__(cfg, env)
+        self._best = torch.full((env.num_envs,), torch.inf, device=env.device)
+
+    def reset(self, env_ids=None):
+        self._best[slice(None) if env_ids is None else env_ids] = torch.inf
+
+    def __call__(self, env, success_term: str, d_max: float):
+        hang = env.reward_manager.get_term_cfg(success_term).func
+        valid = hang._stable & ~env.reset_terminated
+        distance = hang.home_distance.clamp_max(d_max)
+        gain = torch.where(valid & torch.isfinite(self._best), (self._best - distance).clamp_min(0.0), 0.0)
+        self._best[:] = torch.where(valid, torch.minimum(distance, self._best), self._best)
+        return gain / (env.step_dt * d_max)
 
 
 class settle_progress(ManagerTermBase):

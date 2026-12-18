@@ -100,6 +100,16 @@ class DiscoveryTest(unittest.TestCase):
                 ):
                     self.assertLess(names.index(first), names.index(second))
                 self.assertEqual(task.episode_length_s, 25.0)
+                self.assertLess(names.index("hung"), names.index("home_request"))
+                self.assertLess(names.index("hung"), names.index("home_progress"))
+                self.assertIs(task.rewards.home_request.func, hang.home_request)
+                self.assertIs(task.rewards.home_progress.func, hang.home_progress)
+                self.assertEqual(task.rewards.hung.params["hold_steps"], 30)
+                self.assertEqual(task.rewards.hung.params["home_tol"], 0.2)
+                self.assertAlmostEqual(
+                    sum(getattr(task.rewards, k).weight for k in ("home_coarse", "home", "home_request")),
+                    cfg.HANG_HOME_INCOME,
+                )
 
     def test_no_held_reset_leaves_worlds_untouched(self):
         self.env._held_started.fill_(True)
@@ -675,6 +685,102 @@ class DiscoveryTest(unittest.TestCase):
         self.assertEqual(log["Metrics/hung_and_home"], 0.0)
         self.assertEqual(log["Metrics/practice_hang_success"], 1.0)
         self.assertEqual(log["Metrics/practice_hung_and_home"], 1.0)
+
+    def test_home_request_scores_scaled_arm_targets_only_during_stable_hang(self):
+        home = torch.tensor([[1.2, 0.04, -0.7]]).repeat(3, 1)
+        self.env.scene["robot"] = State(data=State(default_joint_pos=State(torch=home)))
+        stable = torch.tensor([True, True, True])
+        self.terms["hung"] = State(func=State(_stable=stable))
+        actions = torch.tensor([[0.4, -0.7], [0.4, -0.15], [0.4, 0.4]])
+        arm = State(
+            raw_actions=actions.clone(),
+            _scale=torch.tensor([0.5, 1.0]),
+            _offset=torch.tensor([1.0, 0.0]),
+            _asset=self.env.scene["robot"],
+            _joint_ids=[0, 2],
+        )
+        self.env.action_manager = State(get_term=lambda name: arm)
+
+        def score():
+            return hang.home_request(self.env, "hung", "arm_action", 0.55)
+
+        torch.testing.assert_close(score(), torch.tensor([1.0, 0.5, 0.2]))
+        torch.testing.assert_close(arm.raw_actions, actions)
+        stable[0] = False
+        self.env.reset_terminated[1] = True
+        arm.raw_actions[2, 0] = torch.nan
+        self.assertFalse(score().any())
+
+    def test_home_progress_uses_measured_improvements_without_latch_or_reentry_bonus(self):
+        stable = torch.tensor([False, False, False])
+        distance = torch.tensor([2.0, 0.0, 1.0])
+        self.terms["hung"] = State(func=State(_stable=stable, home_distance=distance))
+        progress = hang.home_progress(State(), self.env)
+
+        def step():
+            return progress(self.env, "hung", 4.0) * self.env.step_dt
+
+        self.assertFalse(step().any())
+        stable.fill_(True)
+        self.assertFalse(step().any())
+        distance[:] = 0.5
+        torch.testing.assert_close(step(), torch.tensor([0.375, 0.0, 0.125]))
+        distance[:] = 1.5
+        self.assertFalse(step().any())
+        stable.zero_()
+        distance.zero_()
+        self.assertFalse(step().any())
+        stable.fill_(True)
+        self.env.reset_terminated[2] = True
+        progress.reset(torch.tensor([0]))
+        torch.testing.assert_close(step(), torch.zeros(3))
+        self.env.reset_terminated.zero_()
+        torch.testing.assert_close(step(), torch.tensor([0.0, 0.0, 0.125]))
+        self.assertFalse(step().any())
+
+    def test_home_hold_needs_all_six_measured_joints_for_thirty_consecutive_steps(self):
+        task = hang.hung_released(State(params={"require_entry": True}), self.env)
+        joints = torch.zeros(3, 8)
+        self.env.scene["robot"] = State(
+            data=State(joint_pos=State(torch=joints), default_joint_pos=State(torch=torch.zeros_like(joints)))
+        )
+        self.term.engaged.fill_(True)
+        joints[:, 6:] = 1.0  # the carriages are outside the six-arm-joint norm
+        joints[1, :6] = 0.1  # each joint is close, but the combined error exceeds 0.2
+        joints[2, 0] = 0.2
+
+        def step():
+            task(
+                self.env,
+                "pads",
+                "tree",
+                0.01,
+                0.25,
+                0.17,
+                30,
+                **self.gate,
+                require_entry=True,
+                home_cfg=State(name="robot", joint_ids=list(range(6))),
+            )
+
+        def forces(env, name):
+            return torch.zeros(3, 2) if name == "pads" else torch.ones(3, 1)
+
+        with (
+            patch.object(hang, "_pad_force_mags", forces),
+            patch.object(hang, "tree_tilt", return_value=torch.zeros(3)),
+        ):
+            for _ in range(30):
+                step()
+            self.assertTrue(task._stable.all())
+            self.assertEqual(task._home_stable.tolist(), [True, False, False])
+            joints[:, :6] = 0.0
+            for _ in range(29):
+                step()
+            self.assertEqual(task._home_stable.tolist(), [True, False, False])
+            self.term.tree_outside[1] = True
+            step()
+            self.assertEqual(task._home_stable.tolist(), [True, False, True])
 
     def test_progress_cannot_be_farmed(self):
         term = hang.best_progress(State(), self.env)
