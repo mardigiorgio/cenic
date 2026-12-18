@@ -44,6 +44,16 @@ def handle_alignment(points, origin, direction):
     return distance, broad + 22 * centered, centered
 
 
+def approach_quality(left, right, left_sorted, right_sorted):
+    """Pay for the better of two simultaneous opportunities, in either order.
+
+    Sweeping across all the handles before extracting anything should be
+    worth no more than approaching the first one well. A tool resting in
+    its bin frees the hand for the other one.
+    """
+    return torch.maximum(left, right), torch.maximum(left * right_sorted, right * left_sorted)
+
+
 def tool_obs(env):
     points = pads(env)
     cup, cq = pose(env, "cup")
@@ -85,13 +95,15 @@ class SortReward(EpisodeTerm):
         "spoon_sorted",
         "fork_aligned",
         "spoon_aligned",
+        "fork_firm",
+        "spoon_firm",
         "one_sorted",
         "cup_tipped",
         "both_in",
         "success_rate",
     )
 
-    def score(self, env, points, kind, obj, contact, cup, valid):
+    def score(self, env, points, kind, obj, contact, cup, upright, steady, valid):
         target = kind + "_bin"
         p, q = pose(env, obj)
         direction = axis(q, 0)
@@ -99,16 +111,27 @@ class SortReward(EpisodeTerm):
         centre = p - 0.05 * direction
         distance, reach, between = handle_alignment(points, p, direction)
         lined_up = self.latch(kind + "_aligned", (between > 0.40) & valid)
-        clamped = clamp(env, contact, points) & (distance < 0.048)
+        clamped = clamp(env, contact, points) & (distance < 0.033)
         grasped = self.latch(kind + "_grasp", clamped)
+        # Contact with the handle has to begin while the head is still
+        # inside the upright mug. A fallen utensil cannot earn extraction.
+        tip = local(env, "cup", head)
+        seated = (norm(tip[:, :2]) < 0.034) & (tip[:, 2] > 0.005) & (tip[:, 2] < 0.097)
+        free = ~touching(env, contact)
+        grace = self.consecutive(kind + "_flight", free)
+        pickup = self.buffer(kind + "_pickup", torch.bool)
+        pickup[:] = ((pickup & (grace < 3)) | (clamped & seated)) & upright & valid
+        purchase = self.consecutive(kind + "_purchase", clamped & pickup)
+        firm = self.latch(kind + "_firm", purchase >= 4)
+        reach = (reach + 15 * between * steady) * upright * valid
         cup_base = torch.maximum(cup[:, 2], env.scene.env_origins[:, 2] + TABLE)
         lifted = ((head[:, 2] - cup_base - 0.014) / 0.111).clamp(0, 1)
-        cleared = self.latch(kind + "_clear", clamped & (lifted >= 1))
+        cleared = self.latch(kind + "_clear", pickup & firm & clamped & (lifted >= 1))
+        holding = clamped & (pickup | cleared)
         delta = local(env, target, centre)
         lateral = norm(delta[:, :2])
         above = self.latch(kind + "_above", cleared & clamped & (lateral < 0.065))
         inside, bottom = in_bin(env, obj, kind, target)
-        free = ~touching(env, contact)
         contact_bin = touching(env, kind + "_inside")
         quiet = speed(env, obj) < 0.05
         settled = inside & cleared & free & contact_bin & quiet & bin_stands(env, target) & valid
@@ -123,27 +146,26 @@ class SortReward(EpisodeTerm):
         error = torch.hypot(lateral, (delta[:, 2] - 0.105).clamp_min(0))
         place = torch.exp(-error / 0.16) * (30 + 20 * alignment) + 22 * torch.exp(-error / 0.045)
         transfer = torch.where(cleared, 1.0, lifted.square())
-        carry = clamped * (12 * lifted + 10 * cleared + transfer * place)
+        carry = holding * (12 * lifted + 10 * cleared + transfer * place)
         supported = cleared & (lateral < 0.065) & (bottom < 0.065) & contact_bin
         carry = torch.where(supported, torch.maximum(carry, 80 + 14 * alignment), carry)
         carry = torch.where(settled, 94.0, carry)
         # Retain credit briefly across first impact or a clean drop into the bin.
         previous = self.buffer(kind + "_previous")
-        grace = self.consecutive(kind + "_flight", free)
         flight = above & free & (grace <= 8) & (lateral < 0.08) & ~env.reset_time_outs
         carry = torch.where(flight, torch.maximum(previous, carry), carry)
         gain = carry - previous
         previous.copy_(carry)
-        gain += self.peak(kind + "_reach", reach * ~cleared)
-        gain += 22 * self.peak(kind + "_pinch", clamped.float())
-        gain += 20 * self.peak(kind + "_extract", clamped * lifted)
-        gain += 18 * self.peak(kind + "_aim", clamped * transfer * place / 72)
+        gain += 20 * self.peak(kind + "_pinch", (clamped & pickup).float())
+        gain += 22 * self.peak(kind + "_support", (purchase / 6).clamp_max(1))
+        gain += 38 * self.peak(kind + "_extract", holding * lifted)
+        gain += 20 * self.peak(kind + "_aim", holding * transfer * place / 72)
         # Release is chosen by the policy. Pay for progressing through the
         # latch's dead band only over a bin that can actually catch this tool.
         ready = above & (lateral < 0.055) & (alignment > 0.65) & (bottom < 0.12)
         gain += 24 * self.peak(kind + "_let_go", release_quality(env, free) * ready)
         gain += 85 * self.peak(kind + "_settle", (count / 12).clamp_max(1))
-        return gain, (grasped, cleared, above, released, sorted_now), lined_up
+        return gain, (grasped, cleared, above, released, sorted_now), lined_up, firm, reach
 
     def __call__(self, env):
         points = pads(env)
@@ -151,8 +173,15 @@ class SortReward(EpisodeTerm):
         tipped = self.latch("tipped", axis(q)[:, 2] < 0.6)
         standing = (axis(q)[:, 2] > 0.96) & (speed(env, "cup") < 0.05)
         valid = ~env.reset_terminated
-        fork, f, fork_aligned = self.score(env, points, *TOOLS[0], cup, valid)
-        spoon, s, spoon_aligned = self.score(env, points, *TOOLS[1], cup, valid)
+        up = axis(q)[:, 2]
+        upright = up > 0.85
+        prev = self.buffer("hand", width=3)
+        mid = points.mean(dim=1)
+        steady = torch.exp(-norm(mid - prev) / (0.10 * env.step_dt))
+        prev.copy_(mid)
+        fork, f, fork_aligned, fork_firm, f_reach = self.score(env, points, *TOOLS[0], cup, upright, steady, valid)
+        spoon, s, spoon_aligned, spoon_firm, s_reach = self.score(env, points, *TOOLS[1], cup, upright, steady, valid)
+        first, second = approach_quality(f_reach, s_reach, f[-1], s[-1])
         both = f[-1] & s[-1]
         released = ~env.action_manager.get_term("gripper_action")._closed[:, 0]
         clear = (
@@ -162,8 +191,10 @@ class SortReward(EpisodeTerm):
             > 0.065
         )
         complete = self.consecutive("both", both & standing & released & clear & valid) >= 18
-        self.record(*f, *s, fork_aligned, spoon_aligned, f[-1] | s[-1], tipped, both, complete)
-        gain = fork + spoon + 150 * self.peak("done", complete.float()) - 8 * self.peak("fall", tipped.float())
+        self.record(*f, *s, fork_aligned, spoon_aligned, fork_firm, spoon_firm, f[-1] | s[-1], tipped, both, complete)
+        gain = fork + spoon + self.peak("first", first) + self.peak("second", second)
+        gain += 150 * self.peak("done", complete.float())
+        gain -= 20 * self.peak("fall", ((0.985 - up) / 0.30).clamp(0, 1))
         return safe(gain) / env.step_dt + 16 * complete
 
 

@@ -345,3 +345,61 @@ def test_fruit_rewards_shallow_insertion_over_edge_pushing():
     assert insertion[0] > 2 * insertion[1:].amax()
     assert access[0] > 2 * access[1]
     assert under.tolist() == [True, True, False]
+
+
+def test_sort_approach_does_not_pay_twice_for_sweeping_the_handles():
+    first, second = utensils.approach_quality(
+        torch.tensor([12, 45, 12, 42]),
+        torch.tensor([45, 12, 42, 12]),
+        torch.tensor([0, 0, 1, 0]),
+        torch.tensor([0, 0, 0, 1]),
+    )
+    assert first.tolist() == [45, 45, 42, 42]
+    assert second.tolist() == [0, 0, 42, 42]
+
+
+def test_sort_requires_grasp_in_the_mug_and_sustained_contact():
+    env = fixture(4)
+    env.scene.body("cup", [0, 0, common.TABLE])
+    # Two legitimate pickups, a tool on the table, and a tool in a tipped mug.
+    env.scene.body("object", [0, 0, 0.186], (0.0, -(2**-0.5), 0.0, 2**-0.5))
+    pos, _ = common.pose(env, "object")
+    pos[2, 0] = 0.11
+    env.scene.body("fork_bin", [0.15, 0, 0.07])
+    env.scene.contact("pad_object_contact")
+    env.scene.contact("fork_inside", False)
+    term = utensils.SortReward(None, env)
+    lever = torch.tensor([[0.008, 0, 0], [-0.008, 0, 0]])
+    upright = torch.tensor([True, True, True, False])
+    for t in range(9):
+        if t == 4:
+            env.scene.sensors["pad_object_contact"].data.force_matrix_w.torch[1] = 0
+        if t == 7:
+            pos[:, 2] += 0.14
+            env.scene.sensors["pad_object_contact"].data.force_matrix_w.torch[1, :, 0, 0] = torch.tensor([1.0, -1.0])
+        term.score(
+            env,
+            pos[:, None] + lever,
+            *utensils.TOOLS[0],
+            common.pose(env, "cup")[0],
+            upright,
+            torch.ones(4),
+            ~env.reset_terminated,
+        )
+    assert term.state["fork_clear"].tolist() == [True, False, False, False]
+
+
+def test_fork_has_three_open_gaps_between_its_four_tines():
+    import numpy as np
+
+    from pxr import Usd
+
+    stage = Usd.Stage.Open(str(common.ASSETS / "fork.usda"))
+    previous = None
+    for i in range(4):
+        mesh = stage.GetPrimAtPath(f"/Item/collisions_tine_{i}/mesh")
+        pts = np.array(mesh.GetAttribute("points").Get())
+        assert pts[:, 0].min() < -0.147
+        if previous is not None:
+            assert pts[:, 1].min() - previous > 0.0025
+        previous = pts[:, 1].max()

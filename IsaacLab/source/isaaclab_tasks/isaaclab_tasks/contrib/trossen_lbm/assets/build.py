@@ -49,8 +49,8 @@ def mesh_parts(name, blob):
     yield "handle", points[np.unique(tet[handle])]
     yield "neck", points[np.unique(tet[~handle & ~head])]
     if name == "fork":
-        # The TRI low mesh has four separate tines.
-        tines = x < -0.118
+        # Stop before the four tines join at the shoulder.
+        tines = x < -0.120
         yield "shoulder", points[np.unique(tet[head & ~tines])]
         sections = np.digitize(y, [-0.0072, 0.0, 0.0072])
         for j in range(4):
@@ -72,6 +72,10 @@ def shapes(archive, link, name):
             yield f"wall_{i}", rot.apply(vertices) + pos[:3]
         else:
             path = col.findtext("geometry/mesh/uri").removeprefix("package://")
+            if name == "fork":
+                # The low-resolution tetrahedra bridge all three gaps, even
+                # at the tips. TRI also ships a resolved mesh in the same frame.
+                path = path.replace("_low.vtk", "_medium.vtk")
             scale = np.fromstring(col.findtext("geometry/mesh/scale", "1 1 1"), sep=" ")
             for part, vertices in mesh_parts(name, archive.read(path)):
                 yield part, rot.apply(vertices * scale) + pos[:3]
