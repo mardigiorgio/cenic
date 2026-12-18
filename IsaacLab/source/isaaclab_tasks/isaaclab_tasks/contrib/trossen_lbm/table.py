@@ -38,6 +38,13 @@ def pads(env):
     return p + quat_apply(robot.data.body_quat_w.torch[:, ids], offsets.expand_as(p))
 
 
+def finger_axis(env):
+    """Direction from the palm towards the ends of the fingers."""
+    if not hasattr(env, "_lbm_pads"):
+        pads(env)
+    return axis(env.scene["robot"].data.body_quat_w.torch[:, env._lbm_pads[0][0]], 0)
+
+
 def jaw(points):
     across = points[:, 0] - points[:, 1]
     return across / norm(across).clamp_min(1e-7)[:, None]

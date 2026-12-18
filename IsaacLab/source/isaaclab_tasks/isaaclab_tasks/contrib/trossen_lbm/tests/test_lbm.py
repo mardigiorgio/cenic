@@ -190,6 +190,7 @@ def test_fruit_requires_rolling_and_rejects_direct_contact(monkeypatch):
     env.scene.body("object", [0, 0, fruit.BOARD_Z], table.QUARTER_TURN)
     env.scene.body("target", [0, 0, 0.07])
     env.scene.body("support", [0, 0.2, 0.07])
+    monkeypatch.setattr(fruit, "finger_axis", lambda _: torch.tensor([[0.0, -1.0, 0.0]]).repeat(3, 1))
     env.scene.contact("board_support")
     env.scene.contact("direct", False)
     env.scene.contact("pad_object_contact", False)
@@ -278,3 +279,13 @@ def test_comparison_checks_matching_inputs_and_separates_faults():
     for field in ("seed", "steps", "worlds", "initial_pose_sha256", "checkpoint_sha256", "sampled", "full_episode"):
         with pytest.raises(ValueError):
             compare.compare(row, dict(other, **{field: not other[field]}))
+
+
+def test_support_requires_insertion_below_the_short_edge():
+    outward = torch.tensor([[0.0, 1.0, 0.0]]).repeat(4, 1)
+    forward = torch.tensor([[0.0, -1.0, 0.0], [0.0, 0.0, -1.0], [0.0, -1.0, 0.0], [0.0, -1.0, 0.0]])
+    here = torch.tensor([[0.145, 0.0, -0.02], [0.145, 0.0, -0.02], [0.112, 0.0, -0.02], [0.112, 0.0, 0.02]])
+    access, insertion, under = fruit.edge_access(here, forward, outward)
+    assert access[0] > access[1]
+    assert insertion[2] > insertion[0] and insertion[3] == 0
+    assert under.tolist() == [False, False, True, False]

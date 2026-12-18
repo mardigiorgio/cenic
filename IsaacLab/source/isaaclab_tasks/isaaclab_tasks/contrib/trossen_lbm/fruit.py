@@ -7,9 +7,9 @@ from isaaclab.managers import ObservationTermCfg, RewardTermCfg
 from isaaclab.utils.configclass import configclass
 
 from .common import TABLE, EpisodeTerm, axis, item, local, norm, pose, safe, sensor, speed, touching
-from .table import BIN_HEIGHT, BIN_Z, QUARTER_TURN, TableEnvCfg, bin_stands, in_bin, pads
+from .table import BIN_HEIGHT, BIN_Z, QUARTER_TURN, TableEnvCfg, bin_stands, finger_axis, in_bin, pads
 
-CENTRE = (-0.02, -0.04)
+CENTRE = (-0.02, -0.14)
 BOARD_Z = TABLE + BIN_HEIGHT + 0.002
 BOARD_HALF = 0.1325
 TARGET_Y = CENTRE[1] - 0.180
@@ -22,6 +22,25 @@ REST = {
     "apple": (0.034067, (0.14941165, 0.51213314, 0.23688470, 0.81196148)),
     "kiwi": (0.025148, (-0.09579008, 0.65716585, -0.10783743, 0.73981646)),
 }
+
+
+def edge_access(here, forward, outward):
+    """How much pad can engage the underside rather than pushing the board away."""
+    alignment = (-(forward * outward).sum(dim=1)).clamp(0, 1)
+    depth = BOARD_HALF - here[:, 0]
+    height = here[:, 2]
+    lateral = (here[:, 1].abs() - 0.07).clamp_min(0)
+    # A vertical finger can get very close while leaning on the edge. Credit
+    # available insertion length at the current finger angle. The nearest
+    # unobstructed approach is around the exposed corner of the board.
+    lower = torch.hypot(lateral, height + 0.024)
+    edge_dist = torch.hypot(depth + 0.012, lower)
+    engagement = torch.hypot(depth - 0.021, lower)
+    below = (height < -0.004) & (height > -0.076)
+    under = below & (depth > 0.0) & (depth < 0.070) & (lateral < 0.09)
+    access = 0.30 * torch.exp(-edge_dist / 0.21) + 0.70 * torch.exp(-edge_dist / 0.058)
+    insertion = torch.exp(-engagement / 0.035) * below * ((depth + 0.015) / 0.030).clamp(0, 1)
+    return access * alignment, insertion, under
 
 
 def fruit_obs(env):
@@ -60,6 +79,7 @@ class TransferReward(EpisodeTerm):
 
     names = (
         "board_touch",
+        "below_edge",
         "board_lift",
         "board_tilt",
         "max_tilt_deg",
@@ -85,7 +105,12 @@ class TransferReward(EpisodeTerm):
         # Rolling along the short side toward the receiver spins about the long
         # side. Integrate relative spin only near the deck, ignoring free flight.
         angular = env.scene[name].data.root_ang_vel_w.torch - env.scene["object"].data.root_ang_vel_w.torch
-        on_deck = (rel[:, 0].abs() < BOARD_HALF + 0.01) & (rel[:, 2] > 0.02) & (rel[:, 2] < 0.055)
+        on_deck = (
+            (rel[:, 0].abs() < BOARD_HALF + 0.01)
+            & (rel[:, 1].abs() <= 0.188)
+            & (rel[:, 2] > 0.02)
+            & (rel[:, 2] < 0.055)
+        )
         turn = self.buffer(name + "_turn")
         turn += (angular * spin_axis).sum(dim=1).clamp(-30, 30) * env.step_dt * on_deck * tilted
         toward = ((-rel[:, 0] - 0.012) / (BOARD_HALF - 0.012)).clamp(0, 1)
@@ -112,9 +137,19 @@ class TransferReward(EpisodeTerm):
             (here[:, 0] - BOARD_HALF + 0.016, (here[:, 1].abs() - 0.06).clamp_min(0), here[:, 2] + 0.014), dim=-1
         )
         reach = norm(offset)
-        under = (here[:, 2] <= 0.002) & (here[:, 0] > BOARD_HALF - 0.075)
+        access, insertion, under = edge_access(here, finger_axis(env), axis(q, 0))
+        below = self.latch("below", under)
         touched = touching(env, "pad_object_contact")
-        manipulation = self.latch("touch", touched & under)
+        # With the fingers beneath the edge, transferring an upward load to
+        # the board requires a downward reaction on the gripper.
+        force = env.scene.sensors["pad_object_contact"].data.force_matrix_w.torch
+        supported = (force.sum(dim=(1, 2)) * axis(q)).sum(dim=-1) < -0.035
+        manipulation = self.latch(
+            "touch",
+            touched
+            & (under | (supported & (here[:, 0] < BOARD_HALF + 0.005) & (here[:, 2] < 0)))
+            & (here[:, 0] > BOARD_HALF - 0.07),
+        )
         direct = self.latch("hit", touching(env, "direct"))
         tipped = self.latch("tip", axis(bq)[:, 2] < 0.80)
         valid = ~direct & ~tipped & ~env.reset_terminated
@@ -125,12 +160,20 @@ class TransferReward(EpisodeTerm):
         lifted = self.latch("lifted", controlled & (rise > 0.015))
         tilted = self.latch("tilted", lifted & valid & (slope > 0.055))
         gain = self.peak("approach", 24 * torch.exp(-reach / 0.24) + 24 * torch.exp(-reach / 0.045))
-        gain += self.peak("below", (under & valid) * 12 * torch.exp(-reach / 0.07))
+        gain += 34 * self.peak("clearance", access * valid)
+        gain += 24 * self.peak("below", insertion * valid)
+        gain += 10 * self.peak("load", (supported & under & valid).float())
         gain += 12 * self.peak("contact", (valid & manipulation).float())
         gain += 26 * self.peak("raise", controlled * lift)
         gain += 26 * self.peak("pitch", controlled * (slope / 0.28).clamp(0, 1))
         self.peak("angle", torch.asin(slope.clamp(0, 1)).rad2deg() * controlled)
         gain -= 18 * self.peak("penalty", direct.float() + tipped.float())
+
+        # Leave enough overlap to pivot on the receiving rim. The first
+        # centimetre of lateral motion, including natural pivoting, is free.
+        spacing = board - target
+        slide = torch.hypot(spacing[:, 0], spacing[:, 1] - (CENTRE[1] - TARGET_Y))
+        gain -= 14 * self.peak("slide", ((slide - 0.012) / 0.070).clamp(0, 1))
 
         rolls, seated = [], []
         spin_axis = -axis(q, 1)
@@ -153,6 +196,7 @@ class TransferReward(EpisodeTerm):
         gain += 100 * self.peak("finish", done.float())
         self.record(
             manipulation,
+            below,
             lifted,
             tilted,
             self.best["angle"],
@@ -173,7 +217,7 @@ class TransferReward(EpisodeTerm):
 class FruitTransferEnvCfg(TableEnvCfg):
     def __post_init__(self):
         super().__post_init__()
-        self.configure(20.0, eye=(0.57, -0.39, 0.50), lookat=(-0.02, -0.06, 0.14))
+        self.configure(20.0, eye=(0.57, -0.49, 0.50), lookat=(-0.02, -0.16, 0.14))
         template = self.scene.object
         self.scene.object = item(template, "Object", "board", (*CENTRE, BOARD_Z), QUARTER_TURN)
         # Both bins are upright and movable. The board overlaps the receiving
