@@ -484,3 +484,20 @@ def test_hull_check_detects_a_cut_corner_without_relying_on_vertex_count():
     assert outside_distance(cut, cube) < 1e-9
     assert outside_distance(cube, cut) > 0.0009
     assert outside_distance(cube, cube[::-1]) < 1e-9
+
+
+def test_an_oblique_load_under_the_board_scores_above_glancing_contact():
+    outward = torch.tensor([[0.0, 1.0, 0.0]]).repeat(4, 1)
+    forward = torch.tensor([[0.0, -0.75, -0.66]]).repeat(4, 1)
+    here = torch.tensor([[0.108, 0.0, -0.064], [0.129, 0.0, -0.024], [0.108, 0.0, 0.006], [0.108, 0.0, -0.103]])
+    _, insertion, under = fruit.edge_access(here, forward, outward)
+    assert insertion[0] > 5 * insertion[1] > 0
+    assert under.tolist() == [True, True, False, False]
+    assert insertion[2:].sum() == 0
+    pivot = fruit.pivot_quality(
+        torch.tensor([0.025, 0.025, 0.025, 0.0]),
+        torch.tensor([0.12, 0.12, 0.0, 0.12]),
+        torch.tensor([0.005, 0.09, 0.005, 0.005]),
+    )
+    assert pivot[0] > 4 * pivot[1] > 0
+    assert pivot[2:].sum() == 0

@@ -36,18 +36,23 @@ def edge_access(here, forward, outward):
     # unobstructed approach is around the exposed corner of the board.
     lower = torch.hypot(lateral, height + 0.024)
     edge_dist = torch.hypot(depth + 0.012, lower)
-    engagement = torch.hypot(depth - 0.021, lower)
-    below = (height < -0.004) & (height > -0.076)
+    below = (height < -0.004) & (height > -0.080)
     under = below & (depth > 0.0) & (depth < 0.070) & (lateral < 0.09)
     access = 0.30 * torch.exp(-edge_dist / 0.21) + 0.70 * torch.exp(-edge_dist / 0.058)
-    # With 20 mm of pad beneath the board a 40-degree approach puts
-    # the back of the finger through the edge. Reward a shallow approach,
-    # even while still outside. A finger pushing on the end has little leverage.
-    # The coarse term stays linear in alignment so a steep approach
-    # can improve before any contact. Only the load-bearing bonus needs
-    # the finger to fit along the underside.
-    insertion = torch.exp(-engagement / 0.035) * below * ((depth + 0.015) / 0.030).clamp(0, 1)
+    # On an oblique approach it is the back of the finger that supports
+    # the board. The pads can be several centimetres below it. Reward the
+    # available overlap before the load is applied, across that whole gap.
+    depth_score = (depth / 0.032).clamp(0, 1)
+    insertion = under * depth_score * torch.exp(-lateral / 0.040)
     return access * alignment, insertion, under
+
+
+def pivot_quality(rise, slope, slide):
+    """Separate rotating the board from pushing it flat across both bins."""
+    pitch = (slope / 0.075).clamp(0, 1)
+    raised = (rise / 0.018).clamp(0, 1)
+    pivot = torch.minimum(raised, pitch)
+    return pivot * torch.exp(-(slide - 0.016).clamp_min(0) / 0.038)
 
 
 def leverage(here, cosine):
@@ -99,6 +104,8 @@ class TransferReward(EpisodeTerm):
         "upward_load",
         "approach_angle_deg",
         "max_slide_mm",
+        "pad_depth_mm",
+        "deep_support",
         "board_lift",
         "board_tilt",
         "max_tilt_deg",
@@ -192,13 +199,19 @@ class TransferReward(EpisodeTerm):
         tilted = self.latch("tilted", lifted & valid & (slope > 0.055))
         gain = self.peak("approach", 24 * torch.exp(-reach / 0.24) + 24 * torch.exp(-reach / 0.045))
         gain += 34 * self.peak("clearance", access * valid)
-        gain += 24 * self.peak("below", insertion * valid)
-        gain += 10 * self.peak("load", (supported & under & valid).float())
-        gain += 12 * self.peak("contact", (valid & manipulation).float())
-        gain += 42 * self.peak("lever", leverage(here, cosine) * centered * valid)
+        # A glancing load is easy to achieve against the narrow vertical
+        # edge. It contributes little until there is room to pivot.
+        overlap = insertion * valid
+        self.peak("overlap", (BOARD_HALF - here[:, 0]) * under * valid)
+        deep = self.latch("deep", supported & (overlap > 0.5))
+        gain += 52 * self.peak("below", overlap * (0.65 + 0.35 * centered))
+        gain += 34 * self.peak("seat", overlap * supported)
+        gain += 6 * self.peak("load", (supported & under & valid).float())
+        gain += 6 * self.peak("contact", (valid & manipulation).float())
+        gain += 16 * self.peak("lever", leverage(here, cosine) * centered * valid)
         gain += 38 * self.peak("raise", controlled * lift)
         gain += 35 * self.peak("pitch", controlled * (slope / 0.28).clamp(0, 1))
-        gain += 22 * self.peak("pivot", controlled * (rise / 0.018).clamp(0, 1) * centered)
+        gain += 46 * self.peak("pivot", controlled * pivot_quality(rise, slope, slide))
         self.peak("angle", torch.asin(slope.clamp(0, 1)).rad2deg() * controlled)
         gain -= 18 * self.peak("penalty", direct.float() + tipped.float())
         gain -= 14 * self.peak("drift", ((slide - 0.012) / 0.070).clamp(0, 1))
@@ -228,6 +241,8 @@ class TransferReward(EpisodeTerm):
             loaded,
             torch.acos(self.best["incidence"]).rad2deg(),
             1000 * self.best["slide"],
+            1000 * self.best["overlap"],
+            deep,
             lifted,
             tilted,
             self.best["angle"],
