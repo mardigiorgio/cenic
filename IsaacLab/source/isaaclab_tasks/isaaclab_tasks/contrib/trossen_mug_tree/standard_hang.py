@@ -576,7 +576,9 @@ class retained_carry(ManagerTermBase):
 
         self._closest[:] = torch.where(carrying & (lift >= 1), torch.minimum(self._closest, distance), self._closest)
         lifted = torch.isfinite(self._closest)
-        self._dropped |= lifted & ~entry.engaged & ~grace & (lift == 0)
+        # Faults clear engagement even when the mug is still hanging. Only
+        # classify loss of support on a live sample, as in the policy probe.
+        self._dropped |= lifted & ~entry.engaged & ~grace & (lift == 0) & ~env.reset_terminated
         self._retreated |= carrying & (distance > self._closest + 0.10)
         self._path += torch.where(moving & lifted, travel, 0.0)
         return _finite(gain - detour_cost * detour) / env.step_dt

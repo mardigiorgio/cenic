@@ -146,6 +146,9 @@ elif task == "tree":
         sys.exit(0)
     row = r["levels"][table]
     print(f"   start {table}, clamped {row['ever_clamped']}, lifted {row['ever_lifted']} of {row['worlds']}")
+    if "drop_after_lift" in row:
+        print(f"   among lifts, lost support {row['drop_after_lift']}, retreated 10 cm {row['retreat_10cm_after_lift']}")
+        print(f"   median handle travel {row['handle_travel_m_median']} m, closest to tip {row['closest_tip_m_median']} m")
     end = row.get("hung_worlds_at_end", {})
     if "thread_attempt" in row:
         print(f"   entries {row['thread_attempt']}, then toppled {row['thread_then_topple']}, stable at end {row['stable_hang_at_end']} of {row['worlds']}")

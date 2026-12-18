@@ -267,6 +267,17 @@ class DiscoveryTest(unittest.TestCase):
         torch.testing.assert_close(total, torch.zeros(3), atol=2e-5, rtol=0)
         self.assertTrue(self.carry._dropped.all())
 
+    def test_fault_while_hanging_does_not_report_a_drop(self):
+        self.carry_step()
+        self.xyz[:, 1] = 0.095
+        self.held.zero_()
+        self.carry_step()
+        self.assertTrue(self.term.engaged.all())
+        self.env.reset_terminated[1] = self.flags["command_fault"][1] = True
+        self.carry_step()
+        self.assertFalse(self.carry._dropped.any())
+        self.assertEqual(self.carry._credit.tolist(), [80.0, 0.0, 80.0])
+
     def test_practice_starts_are_outside_the_tip(self):
         states = cfg._approach_starts()
         pose = torch.tensor([st["object_pose"] for st in states])

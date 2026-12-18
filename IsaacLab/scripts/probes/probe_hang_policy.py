@@ -433,6 +433,7 @@ def main() -> int:
         hung_term = u.reward_manager.get_term_cfg("hung").func
         discovery = u.reward_manager.get_term_cfg("hung").params.get("require_entry", False)
         entry = u.reward_manager.get_term_cfg("progress").func if discovery else None
+        carry = u.reward_manager.get_term_cfg("carry_insert").func if discovery else None
 
         print(
             f"[hang-policy] visualizers {[type(v).__name__ for v in u.sim.visualizers]}, continuous rendering {bool(u.sim.is_rendering)}, physics runs the decimation loop {bool(u._physics_handles_decimation)}, recorded-start skip {u.cfg.events.reset_held_start.params.get('skip_env_ids')}",
@@ -831,6 +832,14 @@ def main() -> int:
             if discovery:
                 attempted |= entry.entered_now & alive
                 ever["threaded"] |= entry.threaded_now & alive
+                # Freeze each world's statistics before an automatic reset replaces its mug.
+                for key, value in (
+                    ("drop_after_lift", carry._dropped),
+                    ("retreat_10cm_after_lift", carry._retreated),
+                    ("handle_travel_m", carry._path),
+                    ("closest_tip_m", carry._closest),
+                ):
+                    last[key] = torch.where(live, value, last.get(key, value))
             else:
                 ever["threaded"] |= threaded & live
             ever["hung"] |= latched & live
@@ -1153,6 +1162,10 @@ def main() -> int:
                     thread_attempt=attempted,
                     thread_then_topple=attempted & toppled,
                     stable_hang_at_end=alive & hung_term._stable,
+                    drop_after_lift=last["drop_after_lift"],
+                    retreat_10cm_after_lift=last["retreat_10cm_after_lift"],
+                    handle_travel_m=last["handle_travel_m"],
+                    closest_tip_m=torch.where(torch.isfinite(last["closest_tip_m"]), last["closest_tip_m"], -1.0),
                 )
             with open(args_cli.per_env_out, "w") as f:
                 json.dump({k: (v.tolist() if torch.is_tensor(v) else v) for k, v in per_env.items()}, f)
@@ -1216,6 +1229,11 @@ def main() -> int:
                 row["thread_attempt"] = int((attempted & m).sum())
                 row["thread_then_topple"] = int((attempted & toppled & m).sum())
                 row["stable_hang_at_end"] = int((alive & hung_term._stable & m).sum())
+                lifted = m & torch.isfinite(last["closest_tip_m"])
+                for key in ("drop_after_lift", "retreat_10cm_after_lift"):
+                    row[key] = int((last[key] & lifted).sum())
+                for key in ("handle_travel_m", "closest_tip_m"):
+                    row[key + "_median"] = round(float(torch.quantile(last[key][lifted], 0.5)), 4) if lifted.any() else None
             if levels is None:
                 row["motion"] = report["motion"]
             q3t = torch.tensor([0.1, 0.5, 0.9], device=dev)
