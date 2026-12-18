@@ -305,6 +305,10 @@ def test_support_requires_insertion_below_the_short_edge():
     assert access[0] > access[1]
     assert insertion[2] > insertion[0] and insertion[3] == 0
     assert under.tolist() == [False, False, True, False]
+    # A near miss just outside the edge has no leverage yet, but moving
+    # below the lip is already useful. Hovering over the deck never is.
+    score = fruit.underside_proximity(here)
+    assert score[2] > score[0] > 0 and score[3] == 0
 
 
 def test_rack_and_transfer_share_the_oxo_mesh():

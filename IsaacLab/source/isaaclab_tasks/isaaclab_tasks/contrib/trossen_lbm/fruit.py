@@ -47,6 +47,17 @@ def edge_access(here, forward, outward):
     return access * alignment, insertion, under
 
 
+def underside_proximity(here):
+    """Credit a close approach from below before any actual overlap."""
+    depth = BOARD_HALF - here[:, 0]
+    height = here[:, 2]
+    lateral = (here[:, 1].abs() - 0.07).clamp_min(0)
+    lower = torch.hypot(lateral, height + 0.024)
+    engagement = torch.hypot(depth - 0.021, lower)
+    below = (height < -0.004) & (height > -0.080)
+    return torch.exp(-engagement / 0.035) * below * ((depth + 0.015) / 0.030).clamp(0, 1)
+
+
 def pivot_quality(rise, slope, slide):
     """Separate rotating the board from pushing it flat across both bins."""
     pitch = (slope / 0.075).clamp(0, 1)
@@ -199,6 +210,7 @@ class TransferReward(EpisodeTerm):
         tilted = self.latch("tilted", lifted & valid & (slope > 0.055))
         gain = self.peak("approach", 24 * torch.exp(-reach / 0.24) + 24 * torch.exp(-reach / 0.045))
         gain += 34 * self.peak("clearance", access * valid)
+        gain += 24 * self.peak("underside", underside_proximity(here) * valid)
         # A glancing load is easy to achieve against the narrow vertical
         # edge. It contributes little until there is room to pivot.
         overlap = insertion * valid
@@ -206,8 +218,8 @@ class TransferReward(EpisodeTerm):
         deep = self.latch("deep", supported & (overlap > 0.5))
         gain += 52 * self.peak("below", overlap * (0.65 + 0.35 * centered))
         gain += 34 * self.peak("seat", overlap * supported)
-        gain += 6 * self.peak("load", (supported & under & valid).float())
-        gain += 6 * self.peak("contact", (valid & manipulation).float())
+        gain += 10 * self.peak("load", (supported & under & valid).float())
+        gain += 12 * self.peak("contact", (valid & manipulation).float())
         gain += 16 * self.peak("lever", leverage(here, cosine) * centered * valid)
         gain += 38 * self.peak("raise", controlled * lift)
         gain += 35 * self.peak("pitch", controlled * (slope / 0.28).clamp(0, 1))
