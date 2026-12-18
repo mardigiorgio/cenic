@@ -83,7 +83,7 @@ Positions below are in metres in the [rig frame](../trossen_mug_lift/REAL_SETUP.
 
 ## Asset provenance and tests
 
-The mugs and tree use the existing Trossen task assets. The additional USDA assets are derived from the [TRI LBM Eval 1.1.0 release](https://github.com/ToyotaResearchInstitute/lbm_eval/releases/tag/1.1.0). The converter verifies the wheel digest, reads SDF inertias and collision geometry, then writes convex parts in the original frames. The fork uses TRI’s medium-resolution collision mesh because the low version joins its tips. The four fork tines, spoon sections, floor and four bin walls remain separate. Contact geometry is a convex approximation. The two upstream license files are in `assets/`.
+The mugs and tree use the existing Trossen task assets. The additional USDA assets are derived from the [TRI LBM Eval 1.1.0 release](https://github.com/ToyotaResearchInstitute/lbm_eval/releases/tag/1.1.0). The converter verifies the wheel digest, reads SDF inertias and collision geometry, then writes convex parts in the original frames. The fork uses TRI’s medium-resolution collision mesh because the low version joins its tips. The four fork tines, spoon sections, floor and four bin walls remain separate. Contact geometry is a convex approximation. Each part explicitly permits enough vertices for Newton to preserve its hull. The default 64-vertex limit can change both a grip and a rolling surface by millimetres. The two upstream license files are in `assets/`.
 
 ```bash
 pkg=source/isaaclab_tasks/isaaclab_tasks/contrib/trossen_lbm

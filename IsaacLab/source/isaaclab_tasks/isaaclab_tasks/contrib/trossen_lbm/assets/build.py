@@ -16,7 +16,7 @@ import numpy as np
 from scipy.spatial import ConvexHull
 from scipy.spatial.transform import Rotation
 
-from pxr import Gf, Usd, UsdGeom, UsdPhysics, Vt
+from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics, Vt
 
 SHA256 = "97d61eb617d2d409d7c5873824ff79d26f6dd1a5532e428d4d320fac15c2957d"
 ASSETS = {
@@ -91,6 +91,10 @@ def write_hull(stage, path, xyz, color):
     shape = UsdGeom.Mesh.Define(stage, path)
     shape.CreateSubdivisionSchemeAttr("none")
     shape.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(xyz[unique].astype(np.float32)))
+    if len(unique) > 64:
+        # The default Newton importer subsamples to 64 vertices. On these
+        # slender handles it can cut more than 2 mm from the gripping faces.
+        shape.GetPrim().CreateAttribute("newton:maxHullVertices", Sdf.ValueTypeNames.Int).Set(len(unique))
     shape.CreateFaceVertexCountsAttr([3] * len(faces))
     shape.CreateFaceVertexIndicesAttr(remap.tolist())
     shape.CreateDisplayColorAttr([Gf.Vec3f(*color)])

@@ -430,3 +430,14 @@ def test_settling_uses_each_world_own_mean_and_physical_units():
     result, _ = settling.residuals(states, [0.045, 0, 0])
     assert result["speed_mm_s"]["max"] == 0
     assert result["position_mm"]["median"] == pytest.approx(45)
+
+
+def test_newton_keeps_the_gripping_surfaces_and_rolling_hulls():
+    from pxr import Usd, UsdGeom
+
+    for name in ("fork", "spoon", "board", "kiwi", "apple"):
+        stage = Usd.Stage.Open(str(common.ASSETS / f"{name}.usda"))
+        for prim in stage.Traverse():
+            if prim.IsA(UsdGeom.Mesh):
+                cap = prim.GetAttribute("newton:maxHullVertices")
+                assert len(UsdGeom.Mesh(prim).GetPointsAttr().Get()) <= (cap.Get() if cap else 64)
