@@ -333,6 +333,33 @@ def clamped_lift(env, target_rise, sensor_name, threshold=0.01, gate="clamp"):
     return held * (mug_clearance(env) / target_rise).clamp(0.0, 1.0)
 
 
+def handle_observation(env, branch_base_env, branch_axis_env, s_range):
+    """Live pose features for aligning the opening, independent of where the two objects were placed."""
+    obj = env.scene["object"].data
+    p = obj.root_pos_w.torch - env.scene.env_origins
+    q = obj.root_quat_w.torch
+    base, axis = branch_frame(env, branch_base_env, branch_axis_env, p)
+    tip = quat_apply_inverse(q, base + s_range[1] * axis - p)
+    direction = quat_apply_inverse(q, axis)
+    delta = tip - _geometry_like(_LOOP_CENTER_B, tip)
+    # Signed errors at the handle plane multiplied by the normal component.
+    # No division by a nearly zero component when the handle is edge-on.
+    offset = delta[:, ::2] * direction[:, 1:2] - delta[:, 1:2] * direction[:, ::2]
+    scale = _geometry_like((0.012, 0.030), tip)
+    return torch.cat((delta.clamp(-0.5, 0.5), direction, torch.tanh(delta / 0.04), torch.tanh(offset / scale)), dim=1)
+
+
+def command_observation(env):
+    """What the rig sent and how fast it is moving, relative to the measured arm."""
+    arm = env.action_manager.get_term("arm_action")
+    q = env.scene["robot"].data.joint_pos.torch[:, arm._joint_ids]
+    lead = (arm._cmd - q) / arm.cfg.cmd_lead
+    velocity = arm._cmd_move / (env.step_dt * arm.cfg.cmd_vel_cap)
+    state = torch.cat((lead, velocity), dim=1).clamp(-1.0, 1.0)
+    # At reset the controller only sets its fresh flag. The next command starts from rest.
+    return torch.where(arm._cmd_fresh[:, None], 0.0, state)
+
+
 def tip_alignment(tip, direction, branch_radius: float) -> torch.Tensor:
     """Approach score in [0, 1] from the branch tip and unit axis in the mug frame.
 
@@ -354,12 +381,16 @@ def tip_alignment(tip, direction, branch_radius: float) -> torch.Tensor:
     # the shaft can strand the loop on the wrong side of the tip. Give progressively
     # less credit for passing behind the free end without threading the handle.
     axial = -(delta * direction).sum(dim=1)
-    lateral = torch.linalg.vector_norm(delta + axial[:, None] * direction, dim=1)
     exposed = torch.exp(axial.clamp_max(0.0) / 0.025)
-    coarse = torch.exp(-distance / 0.24) * (0.35 + 0.25 * normal)
-    aligned = torch.exp(-torch.hypot(axial, 2.0 * lateral) / 0.10) * normal
-    fine = torch.exp(-distance / 0.05) * normal * fit
-    return coarse + exposed * (0.25 * aligned + 0.15 * fine)
+    coarse = torch.exp(-distance / 0.24) * (0.25 + 0.25 * normal)
+    # The narrow side permits only about 5 mm of error. Give a clear gradient
+    # several centimetres out, before contact with the rim can block insertion.
+    # Along-axis progress matters most when the cylinder fits in the opening.
+    width = _geometry_like((0.022, 0.045), tip)
+    miss = torch.linalg.vector_norm(offset / width, dim=1)
+    aligned = torch.exp(-miss - axial.abs() / 0.12) * normal
+    fine = torch.exp(-distance / 0.065) * normal * fit
+    return coarse + exposed * (0.30 * aligned + 0.20 * fine)
 
 
 class best_progress(ManagerTermBase):
@@ -439,6 +470,8 @@ class thread_discovery(ManagerTermBase):
         self._recent = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)
         self._armed = torch.zeros_like(self._recent, dtype=torch.bool)
         self._depth = torch.zeros(env.num_envs, device=env.device)
+        self.depth_m = torch.zeros_like(self._depth)
+        self.support = torch.zeros_like(self._depth)
         self._paid = torch.zeros_like(self._depth)
         # Reuse the original placement-relative test as a measurement, outside the termination manager.
         self._limit = tree_moved(cfg, env) if getattr(cfg, "params", {}).get("tree_limits") else None
@@ -454,6 +487,8 @@ class thread_discovery(ManagerTermBase):
         self._recent[ids] = 0
         self._armed[ids] = False
         self._depth[ids] = 0.0
+        self.depth_m[ids] = 0.0
+        self.support[ids] = 0.0
         self._paid[ids] = 0.0
         if self._limit is not None:
             self._limit.reset(ids)
@@ -471,6 +506,7 @@ class thread_discovery(ManagerTermBase):
         depth_m: float,
         tree_limits: dict | None = None,
         shift_from_placement: bool = True,
+        entry_ramp_m: float = 0.0,
     ):
         tm = env.termination_manager
         if tree_limits is not None:
@@ -507,7 +543,11 @@ class thread_discovery(ManagerTermBase):
         self.inserted |= valid
         fraction = torch.where(valid, (depth / depth_m).clamp(0.0, 1.0), 0.0)
         self._depth[:] = torch.where(self.engaged, torch.maximum(self._depth, fraction), 0.0)
-        current = entry_reward * self.engaged + depth_reward * self._depth
+        self.depth_m[:] = torch.minimum(self._depth * depth_m, (s_range[1] - station).clamp_min(0.0))
+        # A sub-millimetre graze used to alternate +30 and -30 as the handle
+        # bounced across the plane. Ramp that credit over real penetration.
+        self.support[:] = (self._depth * (depth_m / entry_ramp_m)).clamp_max(1.0) if entry_ramp_m else self.engaged
+        current = entry_reward * self.support + depth_reward * self._depth
         # An entry during a bump can still earn credit when the tree recovers.
         # Withdrawal still cancels credit, even if the tree remains displaced.
         current = torch.where(self.tree_outside, torch.minimum(current, self._paid), current)
@@ -542,21 +582,32 @@ class retained_carry(ManagerTermBase):
         self._path = torch.zeros_like(self._credit)
         self._retreated = torch.zeros_like(self._first)
         self._dropped = torch.zeros_like(self._first)
-        self._finished = torch.zeros(env.num_envs, 5, device=env.device)
+        self._finished = torch.zeros(env.num_envs, 6, device=env.device)
+        self.alignment = torch.zeros_like(self._credit)
 
     def reset(self, env_ids=None):
         ids = slice(None) if env_ids is None else env_ids
-        # Last finished episode per world. The last three metrics are conditional on lifting.
+        # Last finished episode per world. Drop, retreat, distance and path are conditional on lifting.
         lifted = torch.isfinite(self._closest[ids])
         self._finished[ids] = torch.stack(
-            (~self._first[ids], lifted, self._dropped[ids], self._retreated[ids], self._path[ids]), dim=1
+            (
+                ~self._first[ids],
+                lifted,
+                self._dropped[ids],
+                self._retreated[ids],
+                self._path[ids],
+                torch.where(lifted, self._closest[ids], 0.0),
+            ),
+            dim=1,
         )
-        seen, lifts, drops, retreats, travel = self._finished.sum(dim=0).tolist()
+        seen, lifts, drops, retreats, travel, closest = self._finished.sum(dim=0).tolist()
         log = self._env.extras.setdefault("log", {})
         log["Metrics/lift_rate"] = lifts / max(seen, 1)
         log["Metrics/drop_after_lift"] = drops / max(lifts, 1)
         log["Metrics/retreat_10cm_after_lift"] = retreats / max(lifts, 1)
         log["Metrics/handle_travel_m"] = travel / max(lifts, 1)
+        log["Metrics/closest_tip_m"] = closest / max(lifts, 1)
+        self.alignment[ids] = 0.0
         self._first[ids] = True
         self._carrying[ids] = False
         self._credit[ids] = 0.0
@@ -571,11 +622,15 @@ class retained_carry(ManagerTermBase):
         mug = env.scene["object"].data
         tip = quat_apply_inverse(mug.root_quat_w.torch, entry.live_tip - mug.root_pos_w.torch)
         alignment = _finite(tip_alignment(tip, entry.direction, branch_radius))
+        self.alignment.copy_(alignment)
         credit = lift * (lift_reward + alignment_reward * alignment)
         # Bridge brief force-sensor gaps without scoring any movement in free flight.
         grace = self._carrying & (lift == 0) & (entry._recent > 0) & ~env.reset_time_outs
         credit = torch.where(grace, self._credit, credit)
-        credit = torch.where(entry.engaged, lift_reward + alignment_reward, credit)
+        # A grazing intersection gives only partial support. Releasing a
+        # threaded mug cannot reduce its score while the branch still supports it.
+        supported = torch.lerp(credit, torch.full_like(credit, lift_reward + alignment_reward), entry.support)
+        credit = torch.where(entry.engaged, torch.maximum(supported, self._credit), credit)
         # Pushing the tree over cannot improve the carry score. A brief excursion
         # alone does not wipe out the previously earned approach credit.
         credit = torch.where(entry.tree_outside, torch.minimum(credit, self._credit), credit)
@@ -605,6 +660,62 @@ class retained_carry(ManagerTermBase):
         self._retreated |= carrying & (distance > self._closest + 0.10)
         self._path += torch.where(moving & lifted, travel, 0.0)
         return _finite(gain - detour_cost * detour) / env.step_dt
+
+
+class insertion_progress(ManagerTermBase):
+    """Reward a better fit, a deeper clean entry and releasing a supported mug once per episode.
+
+    A rejected attempt still teaches how to line up. The separate retained terms
+    continue to charge for withdrawing, losing support and pushing the tree.
+    """
+
+    def __init__(self, cfg, env):
+        super().__init__(cfg, env)
+        self._best = torch.zeros(env.num_envs, 3, device=env.device)
+        self._finished = torch.zeros_like(self._best)
+        self._seen = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+        self._started = torch.zeros_like(self._seen)
+
+    def reset(self, env_ids=None):
+        ids = slice(None) if env_ids is None else env_ids
+        self._finished[ids] = self._best[ids]
+        self._best[ids] = 0.0
+        self._seen[ids] = self._started[ids]
+        self._started[ids] = False
+        count = self._seen.sum().clamp_min(1)
+        _, depth, release = self._finished.unbind(dim=1)
+        log = self._env.extras.setdefault("log", {})
+        log["Metrics/deep_entry"] = float((depth >= 1.0).sum() / count)
+        log["Metrics/released_on_branch"] = float((release >= 1.0).sum() / count)
+
+    def __call__(self, env, sensor_name: str, threshold: float, depth_m: float, weights: tuple[float, float, float]):
+        entry = env.reward_manager.get_term_cfg("progress").func
+        carry = env.reward_manager.get_term_cfg("carry_insert").func
+        lifted = env.reward_manager.get_term_cfg("lifted").func.current >= 1
+        # Credit only new alignment near the tip and new depth from the mug's
+        # own motion. An already seated handle need not move back out to align.
+        aligned = ((carry.alignment - 0.40) / 0.60).clamp(0.0, 1.0)
+        fit = torch.maximum(aligned * lifted, entry.support)
+        seated = (entry.depth_m / depth_m).clamp_max(1.0)
+
+        # The gripper has a wide neutral band. Inside it, give a little feedback
+        # for approaching the opening threshold, only with the handle seated.
+        # Most of the points require the latch to open and both pads to let go.
+        grip = env.action_manager.get_term("gripper_action")
+        released = (_pad_force_mags(env, sensor_name) < threshold).all(dim=1)
+        if grip.cfg.binary:
+            opening = max(grip.cfg.binary_latch, 1e-6)
+            intent = (0.5 + 0.5 * grip.raw_actions.mean(dim=1) / opening).clamp(0.0, 1.0)
+            opened = ~grip._closed[:, 0]
+            release = torch.where(opened, 0.5 + 0.5 * released, 0.25 * intent)
+        else:
+            release = released.float()
+        values = torch.stack((fit, seated, seated * release), dim=1)
+        valid = ~entry.tree_outside & ~env.reset_terminated
+        gain = torch.where(valid[:, None], (values - self._best).clamp_min(0.0), 0.0)
+        self._best += gain
+        self._started.fill_(True)
+        return (gain * _geometry_like(weights, gain)).sum(dim=1) / env.step_dt
 
 
 def approach_overspeed(

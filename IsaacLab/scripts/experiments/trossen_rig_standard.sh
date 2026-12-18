@@ -37,13 +37,14 @@
 #                                                the arm, above S2R_HANG_TREE_LOAD_ALLOWANCE_N (5 N) (0 = no such term)
 #   S2R_HANG_TREE_LOAD_POWER, S2R_HANG_TREE_LOAD_CAP_N   tree: the excess force is counted up to the cap (60 N) and raised
 #                                                to the power (1) before it is charged; at 2 the cost is per N^2-second
-#   S2R_HANG_TREE_TILT_LIMIT_RAD, S2R_HANG_TREE_SHIFT_LIMIT_M   tree: lean and slide of the tree that end the episode
+#   S2R_HANG_TREE_TILT_LIMIT_RAD, S2R_HANG_TREE_SHIFT_LIMIT_M   tree: lean and slide limits for scoring the hang
 #                                                (0.17 rad, 0.05 m); S2R_HANG_TREE_LIMIT_FROM_PLACEMENT=1 measures the
 #                                                slide from where the episode placed the tree, not from its nominal spot
 #   S2R_HANG_HELD_LEVELS                         legacy and outcome: keep only these levels of the recorded starts
 #                                                (below 0 = the return home); with env.events.reset_held_start.params.fraction=1.0
 #                                                a phase trains by itself
 #   S2R_HANG_STD_RANGE="<floor>,<ceiling>"       tree: range of the action noise; equal values fix it (slow profile 0.08,0.3)
+#   RSL_STD_CEILING_SCHEDULE                     slow tree PPO exploration ceiling (0.3@250,0.14@500,0.08@900)
 #   S2R_HANG_APPROACH_SPEED_COST_PER_M           tree: charge per metre the held mug's handle loop travels faster than
 #                                                S2R_HANG_APPROACH_SPEED_FLOOR [m/s] + its distance to the branch over
 #                                                S2R_HANG_APPROACH_TIME_S [s] (0 = no such term); it waits for
@@ -100,6 +101,8 @@ case "$TASK" in
     DEFAULT_ITERS=3000
     if [[ "$S2R_RIG_PROFILE" = slow && "${S2R_HANG_DISCOVERY:-0}" = 1 ]]; then
       export S2R_HANG_HELD_FRACTION=0
+      # Preserve wide exploration for pickup, then narrow PPO noise for the 5 mm clearance.
+      export RSL_STD_CEILING_SCHEDULE="${RSL_STD_CEILING_SCHEDULE:-0.3@250,0.14@500,0.08@900}"
       # Record the mean policy in world zero. The other worlds sample PPO actions.
       export S2R_MEAN_ACTION_ENVS="${S2R_MEAN_ACTION_ENVS:-1}"
     fi ;;

@@ -190,7 +190,8 @@ parser.add_argument(
     "--series_out",
     type=str,
     default="",
-    help="write, for every policy step and world, where the branch's axis crosses the handle's plane (mug frame x, z and the station along the branch), the branch's axis in the mug frame, the tree's slide, the clamp, thread and latch states, and the reward paid on the step with its hung and tree-push parts (npz)",
+    help="write an npz of per-step geometry, contact, rewards and actions in each world, including tip minus loop in"
+    " the mug frame, mean raw gripper action and available rate-limited arm commands and velocities",
 )
 parser.add_argument(
     "--seed",
@@ -437,6 +438,9 @@ def main() -> int:
         discovery = u.reward_manager.get_term_cfg("hung").params.get("require_entry", False)
         entry = u.reward_manager.get_term_cfg("progress").func if discovery else None
         carry = u.reward_manager.get_term_cfg("carry_insert").func if discovery else None
+        insertion = (
+            u.reward_manager.get_term_cfg("insertion").func if "insertion" in u.reward_manager.active_terms else None
+        )
 
         print(
             f"[hang-policy] visualizers {[type(v).__name__ for v in u.sim.visualizers]}, continuous rendering {bool(u.sim.is_rendering)}, physics runs the decimation loop {bool(u._physics_handles_decimation)}, recorded-start skip {u.cfg.events.reset_held_start.params.get('skip_env_ids')}",
@@ -560,6 +564,8 @@ def main() -> int:
         attempted = torch.zeros_like(alive)
         tree_exceeded = torch.zeros_like(alive)
         after_entry = torch.zeros_like(alive)
+        deep_entry = torch.zeros_like(alive)
+        released_on_branch = torch.zeros_like(alive)
         ever = {k: torch.zeros(n, dtype=torch.bool, device=dev) for k in ("held", "lifted", "threaded", "hung")}
         hung_step = torch.full((n,), -1, dtype=torch.long, device=dev)
         min_pre = torch.full((n,), float("inf"), device=dev)
@@ -625,6 +631,9 @@ def main() -> int:
         }
         close_steps = int(round(args_cli.handover_close_s / u.step_dt))
         arm_term = am.get_term("arm_action")
+        # Only the braking profile records the actual command increment each period.
+        record_cmd = getattr(arm_term.cfg, "cmd_vel_cap", 0.0) > 0 and hasattr(arm_term, "_cmd")
+        record_cmd_vel = record_cmd and braked and hasattr(arm_term, "_cmd_move")
         a0 = sum(am.action_term_dim[: terms.index("arm_action")])
         a1 = a0 + am.action_term_dim[terms.index("arm_action")]
         knots, times = None, None
@@ -841,6 +850,9 @@ def main() -> int:
                 tree_exceeded |= entry.tree_outside & alive
                 after_entry |= attempted & entry.tree_outside & alive
                 ever["threaded"] |= entry.threaded_now & alive
+                if insertion is not None:
+                    deep_entry |= live & (insertion._best[:, 1] >= 1.0)
+                    released_on_branch |= live & (insertion._best[:, 2] >= 1.0)
                 # Freeze each world's statistics before an automatic reset replaces its mug.
                 for key, value in (
                     ("drop_after_lift", carry._dropped),
@@ -880,9 +892,9 @@ def main() -> int:
                 tq_s = tree.data.root_quat_w.torch
                 # the handle loop's centre: its speed over the step, its distance to the branch, and the speed above
                 # what the approach rule allows at that distance (not gated on the grasp)
-                loop_s = p_s + _qapply(
-                    obj.data.root_quat_w.torch, torch.tensor(_LOOP_CENTER_B, device=p_s.device).expand_as(p_s)
-                )
+                loop_b_s = p_s.new_tensor(_LOOP_CENTER_B).expand_as(p_s)
+                loop_s = p_s + _qapply(obj.data.root_quat_w.torch, loop_b_s)
+                tip_minus_loop_s = p0_s + s_range[1] * d_s - loop_b_s
                 if loop_prev_s is None:
                     loop_prev_s = loop_s.clone()
                 along_s = ((loop_s - b0_s) * ax_s).sum(dim=-1).clamp(s_range[0], s_range[1])
@@ -947,6 +959,10 @@ def main() -> int:
                             loop_v_s,
                             loop_d_s,
                             loop_over_s,
+                            *tip_minus_loop_s.unbind(dim=1),
+                            act[:, g0:g1].mean(dim=1),
+                            *(arm_term._cmd.unbind(dim=1) if record_cmd else ()),
+                            *((arm_term._cmd_move / float(u.step_dt)).unbind(dim=1) if record_cmd_vel else ()),
                         ],
                         dim=0,
                     ).cpu()
@@ -1130,6 +1146,10 @@ def main() -> int:
                         "loop_speed",
                         "loop_distance",
                         "loop_overspeed",
+                        *[f"tip_minus_loop_{c}" for c in "xyz"],
+                        "gripper_raw_mean",
+                        *[f"cmd_{i}" for i in range(len(arm_term._joint_ids)) if record_cmd],
+                        *[f"cmd_vel_{i}" for i in range(len(arm_term._joint_ids)) if record_cmd_vel],
                     ]
                 ),
                 step_dt=float(u.step_dt),
@@ -1180,6 +1200,8 @@ def main() -> int:
                     handle_travel_m=last["handle_travel_m"],
                     closest_tip_m=torch.where(torch.isfinite(last["closest_tip_m"]), last["closest_tip_m"], -1.0),
                 )
+            if insertion is not None:
+                per_env.update(deep_entry=deep_entry, released_on_branch=released_on_branch)
             with open(args_cli.per_env_out, "w") as f:
                 json.dump({k: (v.tolist() if torch.is_tensor(v) else v) for k, v in per_env.items()}, f)
         scored = group != -2 if levels is None else torch.ones_like(alive)
@@ -1244,6 +1266,9 @@ def main() -> int:
                 row["tree_limit_exceeded"] = int((tree_exceeded & m).sum())
                 row["tree_recovered"] = int((recovered & m).sum())
                 row["stable_hang_at_end"] = int((alive & hung_term._stable & m).sum())
+                if insertion is not None:
+                    row["deep_entry"] = int((deep_entry & m).sum())
+                    row["released_on_branch"] = int((released_on_branch & m).sum())
                 lifted = m & torch.isfinite(last["closest_tip_m"])
                 for key in ("drop_after_lift", "retreat_10cm_after_lift"):
                     row[key] = int((last[key] & lifted).sum())

@@ -290,7 +290,17 @@ TASK=board STARTS="pregrasp policy_home" CKPT="$CKPT" scripts/experiments/trosse
 The slow `TASK=tree` teacher (`S2R_HANG_DISCOVERY=1`) controls all 25 seconds
 from the first action. The arm resets at home with its action offset at home.
 There is no recorded start, handover motion or object-following reset. Start
-a fresh run because earlier checkpoints used a different action offset.
+a fresh run because earlier checkpoints have different observation dimensions.
+The teacher now observes where the live tip and axis are relative to the handle,
+including signed offsets at the plane of the opening. These follow the current
+poses of both objects. With command braking active the teacher also observes
+each joint's command lead and rate. No command from a prior episode is visible
+on reset. The rig observation groups omit the clean handle features.
+
+PPO starts with an action standard deviation ceiling of 0.30 through iteration
+250. The launcher lowers the ceiling linearly to 0.14 at iteration 500 and
+0.08 at 900. `RSL_STD_CEILING_SCHEDULE` overrides these values. The policy
+still chooses every arm and gripper action.
 The existing rig student and the alternative `tree-outcome` task still use
 their own handover and reset conventions.
 
@@ -299,7 +309,8 @@ their own handover and reset conventions.
 | Approach | 12 + 12 | Move toward the rim, then straddle the wall with the pad faces in the mug frame |
 | Pickup | 10 + 4 | Apply an opposing clamp and lift through the first 4 cm |
 | Carry | 8 + 72 | Retain clearance, bring the handle to the exposed tip and align the opening with the projected branch cylinder |
-| Insertion | 30 + 20 | Pass the free end through the opening and increase insertion depth up to 2 cm |
+| Retained insertion | 30 + 20 | Advance the handle over the tip through 6 mm and increase insertion depth up to 2 cm |
+| Best attempt | 30 + 36 + 24 | Improve alignment, reach 12 mm of clean insertion and open the hand while threaded |
 | Settling | 20 + 20 | Extend the longest continuous released hang and the longest simultaneous hang at home, each up to 30 steps |
 
 Approach and pickup pay only for new bests. Carry pays the signed change in
@@ -311,9 +322,19 @@ frozen for up to three steps of missing contact after a lift. Losing support
 costs the remaining carry credit, including at timeout.
 
 Entry requires a clamped lift within the last three steps and crossing both
-the live tip and its previous location. A valid entry transfers support to the
-branch, so opening the hand preserves the full carry credit. Withdrawal loses
-entry and depth credit and requires a fresh insertion. The tree motion cost
+the live tip and its previous location. The near-tip score measures the
+projected error across the opening at two scales. A centered approach 2 cm
+outside the tip scores more than pressing the narrow edge of the opening
+against it. Support transfers to the branch over the first 6 mm, avoiding
+a large jump in credit for a grazing touch. Withdrawal loses the retained
+entry and depth credit and requires a fresh insertion.
+
+The best-attempt reward pays only for improvement over the best alignment,
+depth and release reached in this episode. The release score scales with
+current insertion depth, up to 12 mm. An opening request inside the latch
+deadband can earn at most 6 points. Opening the latch brings the total to
+12, and both pads clearing the mug brings it to 24. Repeated attempts at the
+same depth and opening earn no additional points. The tree motion cost
 still saturates at 20 points. In slow from-home PPO and evaluation, tilt past
 0.17 rad or slide over 5 cm no longer ends an episode. While outside either
 limit, the mug cannot gain carry or insertion credit and the hang and home
@@ -331,6 +352,11 @@ a limit violation during or after an entry, even if the tree recovers.
 `Metrics/tree_limit_exceeded` counts episodes crossing either limit and
 `Metrics/tree_recovered` counts those back inside both limits at the end.
 Both rates use all completed episodes in the start group as the denominator.
+`Metrics/closest_tip_m` averages each lifted episode's closest clamped
+approach before entry. `Metrics/deep_entry` and `Metrics/released_on_branch`
+report how often an episode reached 12 mm of insertion and how often the hand
+opened with both pads clear at that depth. Check `hang_success` separately
+for the final stable, supported hang.
 
 W&B videos show the mean action in world zero by default. The other worlds
 sample the policy. Check `Metrics/lift_rate` alongside `Metrics/drop_after_lift`,

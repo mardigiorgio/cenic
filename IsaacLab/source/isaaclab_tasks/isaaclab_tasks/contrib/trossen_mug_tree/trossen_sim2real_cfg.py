@@ -796,7 +796,17 @@ class TrossenMugHangStdEnvCfg(TrossenMugHangEnvCfg):
             self.terminations.tree_toppled = None
             self.rewards.early_termination.params["term_keys"].remove("tree_toppled")
             self.rewards.progress.params.update(
-                tree_limits=limits, shift_from_placement=HANG_TREE_LIMIT_FROM_PLACEMENT
+                tree_limits=limits, shift_from_placement=HANG_TREE_LIMIT_FROM_PLACEMENT, entry_ramp_m=0.006
+            )
+            self.rewards.insertion = RewTerm(
+                func=hang.insertion_progress,
+                params={
+                    "sensor_name": _HELD["sensor_name"],
+                    "threshold": _HELD["threshold"],
+                    "depth_m": 0.012,
+                    "weights": (30.0, 36.0, 24.0),
+                },
+                weight=1.0,
             )
         else:
             self.terminations.tree_toppled.params = limits
@@ -861,8 +871,13 @@ class TrossenMugHangStdEnvCfg(TrossenMugHangEnvCfg):
         # the mug's position stays on the workspace's scale when a mug leaves the table
         self.observations.policy.object_position.func = mdp.object_position_in_box
         self.observations.policy.object_position.params = {"lower": HANG_WORKSPACE_LOWER, "upper": HANG_WORKSPACE_UPPER}
+        if self._policy_from_home() and getattr(self.actions.arm_action, "cmd_brake", False):
+            self.observations.policy.arm_command = ObsTerm(func=hang.command_observation)
         # the hang's goal follows the tree, so a camera measures it as it measures the mug
         apply_rig_actor_observations(self, measured_goal=True)
+        if self._policy_from_home():
+            # Keep clean simulator poses out of the optional rig observation groups.
+            self.observations.policy.handle = ObsTerm(func=hang.handle_observation, params=dict(_STD_GATE))
         # Legacy starts and explicit diagnostics use this event after the placement events.
         held = _HANG_HELD_STARTS
         if self._policy_from_home():

@@ -81,6 +81,9 @@ class DiscoveryTest(unittest.TestCase):
                 self.assertNotIn("target_pose_env", task.rewards.carry_insert.params)
                 self.assertIs(task.rewards.carry_insert.func, hang.retained_carry)
                 self.assertIsNone(task.terminations.tree_toppled)
+                self.assertIs(task.observations.policy.handle.func, hang.handle_observation)
+                self.assertIs(task.rewards.insertion.func, hang.insertion_progress)
+                self.assertEqual(task.rewards.progress.params["entry_ramp_m"], 0.006)
                 faults = task.rewards.early_termination.params["term_keys"]
                 self.assertNotIn("tree_toppled", faults)
                 self.assertIn("physics_diverged", faults)
@@ -90,6 +93,7 @@ class DiscoveryTest(unittest.TestCase):
                 names = list(vars(task.rewards))
                 for first, second in (
                     ("progress", "carry_insert"),
+                    ("carry_insert", "insertion"),
                     ("lifted", "progress"),
                     ("progress", "hung"),
                     ("hung", "settling"),
@@ -162,6 +166,42 @@ class DiscoveryTest(unittest.TestCase):
         self.assertTrue(1 >= value[0] > value[1] > value[2] > value[3] >= 0)
         torch.testing.assert_close(value[0], value[4])
 
+    def test_clear_approach_beats_blocked_rim_and_guides_large_misses(self):
+        tip = torch.tensor(hang._LOOP_CENTER_B).repeat(5, 1)
+        axis = torch.tensor([[0.0, 1.0, 0.0]]).repeat(5, 1)
+        tip[:, 1] = torch.tensor([-0.003, -0.020, -0.003, -0.026, -0.026])
+        tip[:, 0] += torch.tensor([0.0, 0.0, 0.006, 0.017, 0.027])
+        scores = hang.tip_alignment(tip, axis, 0.00455)
+        self.assertTrue(scores[0] > scores[1] > scores[2] > scores[3] > scores[4])
+        self.assertGreater(float(72 * (scores[3] - scores[4])), 2.0)
+
+    def test_handle_features_are_signed_and_finite_edge_on(self):
+        self.xyz[:, 0] = torch.tensor([-0.03, -0.0483, -0.07])
+        obs = hang.handle_observation(self.env, **self.gate)
+        self.assertEqual(obs.shape, (3, 11))
+        self.assertTrue(obs[0, -2] < 0 < obs[2, -2])
+        self.assertAlmostEqual(float(obs[1, -2]), 0.0, places=5)
+        self.gate["branch_axis_env"] = (1.0, 0.0, 0.0)
+        obs = hang.handle_observation(self.env, **self.gate)
+        self.assertTrue(torch.isfinite(obs).all())
+        self.assertLessEqual(float(obs.abs().max()), 1.0)
+
+    def test_command_feedback_masks_previous_episode(self):
+        q = torch.tensor([[0.1, 0.2]]).repeat(3, 1)
+        self.env.scene["robot"] = State(data=State(joint_pos=State(torch=q)))
+        arm = State(
+            _cmd=q + 0.15,
+            _cmd_move=torch.full_like(q, -0.25 / 30),
+            _cmd_fresh=torch.tensor([False, True, False]),
+            _joint_ids=[0, 1],
+            cfg=State(cmd_lead=0.3, cmd_vel_cap=0.5),
+        )
+        self.env.action_manager = State(get_term=lambda name: arm)
+        feedback = hang.command_observation(self.env)
+        self.assertFalse(feedback[1].any())
+        torch.testing.assert_close(feedback[0], torch.tensor([0.5, 0.5, -0.5, -0.5]))
+        torch.testing.assert_close(feedback[0], feedback[2])
+
     def test_carry_and_entry_follow_live_tree_and_environment_origins(self):
         # Each world has the same relative approach, rotated and translated independently.
         origins = torch.tensor([[2.0, 3.0, 0.0], [0.0, 0.0, 0.0], [-4.0, 2.0, 0.0]])
@@ -187,6 +227,8 @@ class DiscoveryTest(unittest.TestCase):
             return self.carry._credit.clone()
 
         far = place(0.18)
+        obs = hang.handle_observation(self.env, **self.gate)
+        torch.testing.assert_close(obs, obs[1].expand_as(obs), atol=2e-5, rtol=1e-5)
         close = place(0.11)
         self.assertTrue((close > far).all())
         torch.testing.assert_close(close, close[1].expand_as(close), atol=1e-4, rtol=1e-5)
@@ -316,6 +358,64 @@ class DiscoveryTest(unittest.TestCase):
         self.xyz[:, 1] = 0.07
         torch.testing.assert_close(self.advance(), torch.tensor([50.0, 0.0, 50.0]))
         self.assertFalse(self.advance().any())
+
+    def test_graze_has_small_reversible_credit(self):
+        self.gate["entry_ramp_m"] = 0.006
+        self.advance()
+        self.xyz[:, 1] = torch.tensor([0.0999, 0.097, 0.088])
+        entry = self.advance()
+        torch.testing.assert_close(entry, torch.tensor([0.6, 18.0, 42.0]), atol=0.001, rtol=0)
+        self.assertFalse(self.advance().any())
+        self.xyz[:, 1] = 0.11
+        torch.testing.assert_close(self.advance(), -entry)
+        self.assertFalse(self.term.depth_m.any())
+        self.assertFalse(self.term.support.any())
+
+    def test_insertion_rewards_first_improvement_only_and_requires_release(self):
+        self.gate["entry_ramp_m"] = 0.006
+        self.terms["carry_insert"] = State(func=self.carry)
+        reward = hang.insertion_progress(State(), self.env)
+        grip = State(
+            cfg=State(binary=True, binary_latch=0.65),
+            raw_actions=torch.full((3, 2), -0.65),
+            _closed=torch.ones(3, 1, dtype=torch.bool),
+        )
+        self.env.action_manager = State(get_term=lambda name: grip)
+        pad_force = torch.ones(3, 2)
+
+        def step():
+            self.carry_step()
+            with patch.object(hang, "_pad_force_mags", return_value=pad_force):
+                return reward(self.env, "pads", 0.01, 0.012, (30.0, 36.0, 24.0)) * self.env.step_dt
+
+        total = step()
+        self.assertFalse(step().any())
+        self.flags["tree_toppled"][1] = True
+        self.xyz[:2, 1] = 0.085
+        total += step()
+        self.assertAlmostEqual(float(total[0]), 66.0, places=4)
+        self.assertLess(float(total[1]), 30.0)
+        self.flags["tree_toppled"][1] = False
+        total += step()
+        self.assertAlmostEqual(float(total[1]), 66.0, places=4)
+        grip.raw_actions.zero_()
+        torch.testing.assert_close(step(), torch.tensor([3.0, 3.0, 0.0]))
+        grip._closed.zero_()
+        torch.testing.assert_close(step(), torch.tensor([9.0, 9.0, 0.0]))
+        self.held.zero_()
+        pad_force.zero_()
+        torch.testing.assert_close(step(), torch.tensor([12.0, 12.0, 0.0]))
+        self.assertFalse(step().any())
+        self.xyz[:, 1] = 0.11
+        self.held.fill_(1.0)
+        self.assertFalse(step().any())
+        self.xyz[:2, 1] = 0.085
+        self.assertFalse(step().any())
+        reward.reset(torch.tensor([0]))
+        torch.testing.assert_close(step(), torch.tensor([90.0, 0.0, 0.0]))
+        reward.reset()
+        self.assertAlmostEqual(self.env.extras["log"]["Metrics/deep_entry"], 2 / 3)
+        self.assertAlmostEqual(self.env.extras["log"]["Metrics/released_on_branch"], 2 / 3)
 
     def test_recent_grip_required(self):
         self.advance()

@@ -152,6 +152,8 @@ elif task == "tree":
     end = row.get("hung_worlds_at_end", {})
     if "thread_attempt" in row:
         print(f"   entries {row['thread_attempt']}, then outside tree limits {row['thread_then_topple']}, stable at end {row['stable_hang_at_end']} of {row['worlds']}")
+        if "deep_entry" in row:
+            print(f"   deep entries {row['deep_entry']}, released at depth {row['released_on_branch']}")
         print(f"   outside tree limits {row['tree_limit_exceeded']}, back within limits at end {row['tree_recovered']}")
     print(f"   ever hung {row['hung']} of {row['worlds']}, other outcomes {row['not_hung']}")
     print(f"   seconds to hung (p10, median, p90): {row.get('seconds_to_hung_p10_median_p90')}")
