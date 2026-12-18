@@ -224,3 +224,24 @@ def test_only_straddling_pads_get_the_full_handle_bonus():
     assert distance[0] == distance[1] == 0
     assert score[0] > score[1:].max()
     assert between.tolist() == [1, 0, 0, 0]
+
+
+def test_aim_dominates_inverting_high_above_the_table():
+    score = pour.pour_alignment(
+        torch.tensor([0.0, 0.0, 0.5, 0.0]),
+        torch.deg2rad(torch.tensor([80.0, 120.0, 140.0, 120.0])),
+        torch.tensor([1.0, 1.0, 1.0, 0.0]),
+    )
+    assert score[1] > score[0] > score[2]
+    assert score[1] > score[3]
+
+
+def test_shallow_pinch_preferred_to_pressing_the_payload(monkeypatch):
+    monkeypatch.setattr(pour.hang, "rim_alignment", lambda *args: torch.ones(2))
+    monkeypatch.setattr(
+        pour.rig_pick,
+        "pad_positions",
+        lambda _: torch.tensor([[[0.04, 0, 0.08], [0.035, 0, 0.08]], [[0.04, 0, 0.05], [0.035, 0, 0.05]]]),
+    )
+    high, deep = pour.upper_rim(None, pour.RIM, 0.04)
+    assert high > 2 * deep

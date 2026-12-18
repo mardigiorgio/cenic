@@ -57,6 +57,26 @@ def rim_passage(previous, current, outward):
     return crossed & (norm(xy) < 0.030)
 
 
+def upper_rim(env, rim_height, rim_radius):
+    """Preserve annular approach credit, tapering off for deep intrusions."""
+    value = hang.rim_alignment(env, rim_height, rim_radius)
+    z = rig_pick.pad_positions(env)[:, :, 2].amin(dim=1)
+    deep = (rim_height - 0.022 - z).clamp_min(0)
+    return value * (0.35 + 0.65 * torch.exp(-deep / 0.014))
+
+
+class RimProgress(hang.best_progress):
+    _measures = {**hang.best_progress._measures, "reach": upper_rim}
+
+
+def pour_alignment(miss, tilt, outlet):
+    """Support useful tilt over the receiver. A faraway inversion earns little."""
+    closeness = torch.exp(-miss / 0.18)
+    rotation = (tilt / math.radians(125)).clamp_max(1.0)
+    invert = ((tilt - math.radians(75)) / math.radians(50)).clamp(0, 1)
+    return (44 + 49 * rotation + 62 * invert + 26 * outlet * rotation) * closeness + 15 * torch.exp(-miss / 0.045)
+
+
 class PourLift(EpisodeTerm):
     """Only a retained transfer unlocks the existing branch-entry and release rewards."""
 
@@ -131,7 +151,9 @@ class PourLift(EpisodeTerm):
         contact = touching(env, "pad_fruit", 0.08)
         clear = (~contact).float()
         grip = lift * inside * valid
-        gain = 16 * self.peak("grip", grip * (0.5 + 0.5 * shallow * clear))
+        gain = 12 * self.peak("grip", grip)
+        gain += 16 * self.peak("shallow", held * inside * shallow * clear * valid)
+        gain += 12 * self.peak("free", grip * clear)
         sq = pose(env, "object")[1]
         uphill = ((axis(sq, 0)[:, 2] * pinch[:, 0] + axis(sq, 1)[:, 2] * pinch[:, 1]) / 0.035).clamp(-1, 1)
         outlet = (0.5 + 0.5 * uphill) * (0.45 + 0.55 * clear)
@@ -145,17 +167,18 @@ class PourLift(EpisodeTerm):
         height = (0.065 - gap).clamp_min(0) + (gap - 0.14).clamp_min(0)
         miss = torch.hypot(lateral, height)
         closeness = torch.exp(-miss / 0.18)
-        precise = torch.exp(-miss / 0.045)
-        rotation = (tilt / math.radians(125)).clamp_max(1.0)
-        invert = ((tilt - math.radians(75)) / math.radians(50)).clamp(0, 1)
         carrying = lifted & inside & ~exited & valid
         high = self.latch("high", carrying & (gap > 0.045) & (lateral < 0.065))
         tilted = self.latch("tilted", carrying & (tilt > math.radians(70)))
         steep = self.latch("steep", carrying & (tilt > math.radians(110)))
         pinned = self.latch("pinned", carrying & contact)
-        aim = 0.30 + 0.70 * closeness
-        score = 28 * closeness + 8 * precise + aim * (44 * rotation + 44 * invert + 30 * outlet * rotation)
-        gain += self.peak("aim", score * carrying)
+        score = pour_alignment(miss, tilt, outlet)
+        # Keep part of the approach credit at risk while travelling. The
+        # first valid exit locks it in so taking the shot remains worthwhile.
+        previous = self.buffer("carry")
+        credit = torch.where(exited, previous, grip * (10 + score))
+        gain += 0.55 * (credit - previous) + 0.45 * self.peak("aim", score * carrying)
+        previous.copy_(credit)
 
         # Score actual fruit travel out of the cup. There is no credit for a
         # second swing back to a previous maximum. Charge excess lip travel
@@ -164,7 +187,7 @@ class PourLift(EpisodeTerm):
         through = ((src[:, 2] - 0.050) / (RIM - 0.050)).clamp(0, 1)
         drain = through * pouring * (tilt > 1.1)
         self.peak("drain", drain)
-        gain += 42 * self.peak("outward", drain * aim)
+        gain += 42 * self.peak("outward", drain * closeness)
         gain += 24 * self.peak("exit", (out & valid) * closeness)
         prev = self.buffer("lip", width=3)
         moving = self.buffer("moving", torch.bool)
@@ -172,7 +195,7 @@ class PourLift(EpisodeTerm):
         closer = norm(prev - mouth) - norm(lip - mouth)
         excess = (step - closer).clamp_min(0) * moving * carrying
         self.buffer("travel").add_(step * moving * carrying)
-        gain -= 6 * self.peak("detour", self.buffer("excess").add_(excess).clamp_max(3))
+        gain -= 9 * self.peak("detour", self.buffer("excess").add_(excess).clamp_max(4))
         moving.copy_(carrying)
         prev.copy_(lip)
 
@@ -254,6 +277,8 @@ class PourHangEnvCfg(TrossenMugHangStdEnvCfg):
             },
         )
         self.observations.policy.pour = ObservationTermCfg(func=pour_obs)
+        self.rewards.reach.func = RimProgress
+        self.rewards.reach.weight = 18.0
         self.rewards.lifted = RewardTermCfg(func=PourLift, weight=1.0)
         params = dict(self.rewards.progress.params)
         self.rewards.progress = RewardTermCfg(
