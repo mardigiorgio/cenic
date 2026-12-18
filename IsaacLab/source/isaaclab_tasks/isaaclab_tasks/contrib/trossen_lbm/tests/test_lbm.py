@@ -36,7 +36,11 @@ class Scene(dict):
 
 
 def fixture(n=1):
-    grip = NS(_closed=torch.zeros(n, 1, dtype=torch.bool), raw_actions=torch.ones(n, 1), cfg=NS(binary_latch=0.65))
+    grip = NS(
+        _closed=torch.zeros(n, 1, dtype=torch.bool),
+        raw_actions=torch.ones(n, 1),
+        cfg=NS(binary_latch=0.65, binary_latch_close=0.45),
+    )
     return NS(
         num_envs=n,
         device="cpu",
@@ -363,6 +367,7 @@ def test_sort_approach_does_not_pay_twice_for_sweeping_the_handles():
 
 def test_sort_requires_grasp_in_the_mug_and_sustained_contact():
     env = fixture(4)
+    env.action_manager.get_term("gripper_action")._closed[:] = True
     env.scene.body("cup", [0, 0, common.TABLE])
     # Two legitimate pickups, a tool on the table, and a tool in a tipped mug.
     env.scene.body("object", [0, 0, 0.186], (0.0, -(2**-0.5), 0.0, 2**-0.5))
@@ -390,6 +395,22 @@ def test_sort_requires_grasp_in_the_mug_and_sustained_contact():
             ~env.reset_terminated,
         )
     assert term.state["fork_clear"].tolist() == [True, False, False, False]
+
+
+def test_open_or_wedged_fingers_cannot_establish_utensil_purchase():
+    env = fixture(4)
+    env.scene.contact("grasp")
+    grip = env.action_manager.get_term("gripper_action")
+    grip._closed[:, 0] = torch.tensor([True, False, True, True])
+    pts = torch.tensor([[[0.008, 0, 0], [-0.008, 0, 0]]]).repeat(4, 1, 1)
+    pts[2, :, 0] = torch.tensor([0.021, -0.021])
+    distance = torch.tensor([0.001, 0.001, 0.001, 0.055])
+    assert utensils.handle_grip(env, "grasp", pts, distance).tolist() == [True, False, False, False]
+    grip._closed.zero_()
+    grip.raw_actions[:, 0] = torch.tensor([0.3, 0.0, -0.3, -0.45])
+    close = utensils.closing_quality(env, torch.tensor([1.0, 1.0, 1.0, 0.0]))
+    assert close[2] > close[1] > close[0] > 0 and close[3] == 0
+    assert not grip._closed.any()
 
 
 def test_fork_has_three_open_gaps_between_its_four_tines():
