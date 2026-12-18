@@ -263,6 +263,7 @@ def test_comparison_checks_matching_inputs_and_separates_faults():
         steps=960,
         checkpoint_sha256="a",
         initial_pose_sha256="b",
+        mass_kg={"object": 0.0697},
         sampled=False,
         full_episode=True,
         solver="icf",
@@ -276,7 +277,16 @@ def test_comparison_checks_matching_inputs_and_separates_faults():
     other = dict(row, outcomes="!-++-", motion={"physics_dt": 1 / 900, "decimation": 30, "period_s": 1 / 30})
     tally = compare.compare(row, other)
     assert (tally["success_to_miss"], tally["miss_to_success"], tally["either_fault"]) == (1, 2, 2)
-    for field in ("seed", "steps", "worlds", "initial_pose_sha256", "checkpoint_sha256", "sampled", "full_episode"):
+    for field in (
+        "seed",
+        "steps",
+        "worlds",
+        "initial_pose_sha256",
+        "checkpoint_sha256",
+        "sampled",
+        "full_episode",
+        "mass_kg",
+    ):
         with pytest.raises(ValueError):
             compare.compare(row, dict(other, **{field: not other[field]}))
 

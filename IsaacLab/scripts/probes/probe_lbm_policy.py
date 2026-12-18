@@ -27,6 +27,9 @@ parser.add_argument("--trace", type=Path, help="Save scene poses and actions in 
 parser.add_argument("--trace_worlds", type=int, default=8)
 parser.add_argument("--sample", action="store_true", help="Sample the saved PPO distribution for diagnostics")
 parser.add_argument("--output", type=Path, required=True)
+parser.add_argument(
+    "--board_mass_kg", type=float, help="Fruit Transfer only. Test one fixed mass, scaling inertia with it."
+)
 parser.add_argument("--video", action="store_true", help="Record world zero alongside the JSON report")
 parser.add_argument("--wandb_project", help="Optionally log this evaluation and its video as a separate W&B run")
 parser.add_argument("--seconds", type=float, help="Short diagnostic horizon, never reported as a full success")
@@ -43,6 +46,10 @@ if args.num_envs < 1 or args.trace_worlds < 1:
     parser.error("Use a positive number of worlds")
 if args.seconds is not None and not (math.isfinite(args.seconds) and args.seconds > 0):
     parser.error("--seconds must be a positive duration")
+if args.board_mass_kg is not None and not (
+    "FruitTransfer" in args.task and math.isfinite(args.board_mass_kg) and args.board_mass_kg > 0
+):
+    parser.error("--board_mass_kg needs a positive finite mass and a FruitTransfer scene")
 if args.wandb_project and not (args.video and args.checkpoint):
     parser.error("--wandb_project requires --checkpoint and --video")
 if args.video:
@@ -68,7 +75,8 @@ def log_video(report, path):
         job_type="evaluation",
         name=name,
         config={
-            key: report[key] for key in ("task", "checkpoint", "seed", "solver", "motion", "worlds", "sampled", "steps")
+            key: report[key]
+            for key in ("task", "checkpoint", "seed", "solver", "motion", "worlds", "sampled", "steps", "mass_kg")
         },
     ) as run:
         logged = {"video": wandb.Video(str(path), format="mp4", caption=name)}
@@ -107,6 +115,23 @@ def main():
     cfg.seed = args.seed
     if args.checkpoint:
         check_training_motion(cfg, args.checkpoint)
+    if args.board_mass_kg is not None:
+        from isaaclab.managers import EventTermCfg, SceneEntityCfg
+
+        from isaaclab_tasks.contrib.trossen_lbm import oxo
+        from isaaclab_tasks.contrib.trossen_mug_lift import mdp
+
+        scale = args.board_mass_kg / oxo.MASS_KG
+        cfg.events.board_mass = EventTermCfg(
+            func=mdp.randomize_rigid_body_mass,
+            mode="startup",
+            params={
+                "asset_cfg": SceneEntityCfg("object", body_names=".*"),
+                "operation": "scale",
+                "mass_distribution_params": (scale, scale),
+                "recompute_inertia": True,
+            },
+        )
     if args.substeps is not None:
         if args.substeps < 3 or args.substeps % 3:
             parser.error("--substeps must be a positive multiple of three")
@@ -156,10 +181,17 @@ def main():
             joint_ids = u.action_manager.get_term("arm_action")._joint_ids
             start = {k: obj.data.root_pos_w.torch.clone() for k, obj in u.scene.rigid_objects.items()}
             initial = hashlib.sha256()
+            masses = {}
             for name, obj in sorted(u.scene.rigid_objects.items()):
+                mass = obj.data.body_mass.torch.reshape(n, -1).sum(dim=1)
+                if not torch.allclose(mass, mass[:1].expand_as(mass)):
+                    raise ValueError(f"{name} mass varied between worlds")
+                masses[name] = float(mass[0])
                 initial.update(name.encode("utf-8"))
                 initial.update(obj.data.root_pos_w.torch.cpu().numpy().tobytes())
                 initial.update(obj.data.root_quat_w.torch.cpu().numpy().tobytes())
+            if args.board_mass_kg and not math.isclose(args.board_mass_kg, masses["object"], rel_tol=1e-5):
+                raise ValueError("Requested board mass did not reach the simulator")
             initial.update(u.scene["robot"].data.joint_pos.torch.cpu().numpy().tobytes())
             displacements = {k: torch.zeros(n, device=dev) for k in start}
             trace = {}
@@ -257,6 +289,7 @@ def main():
                 "checkpoint": str(args.checkpoint) if args.checkpoint else None,
                 "checkpoint_sha256": checkpoint_sha,
                 "initial_pose_sha256": initial.hexdigest(),
+                "mass_kg": masses,
                 "seed": args.seed,
                 "worlds": n,
                 "solver": args.solver,

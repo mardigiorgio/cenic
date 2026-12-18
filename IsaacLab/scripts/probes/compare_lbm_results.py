@@ -21,13 +21,14 @@ def signature(report):
     if results.count("+") != report["successes"] or results.count("!") != report["faults"]:
         raise ValueError("Outcome totals disagree with the per-world results")
     return motion, {
-        k: report[k] for k in ("task", "seed", "worlds", "steps", "checkpoint_sha256", "initial_pose_sha256", "sampled")
+        k: report[k]
+        for k in ("task", "seed", "worlds", "steps", "checkpoint_sha256", "initial_pose_sha256", "sampled", "mass_kg")
     }
 
 
 def compare(reference, other):
     if signature(reference) != signature(other):
-        raise ValueError("Mismatched checkpoint, initial poses, controller, seed, worlds, horizon or action mode")
+        raise ValueError("Mismatched checkpoint, poses, masses, controller, seed, worlds, horizon or action mode")
     pairs = list(zip(reference["outcomes"], other["outcomes"], strict=True))
     return {
         "solver": other["solver"],

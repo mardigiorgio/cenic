@@ -49,7 +49,7 @@ SOLVER=icf-adaptive LBM_SUBSTEPS=15 scripts/experiments/trossen_lbm.sh eval --ou
 unset TASK CKPT NUM_ENVS
 ```
 
-The comparison rejects different checkpoint hashes, initial poses, action modes, seeds and controller settings. Lost and gained counts refer to the same world indices in the first file. The separate fault column covers pairs with a fault in either run. Inspect which event first changes as the step is refined. Check convergence of the fine-step runs and review their motion audits before attributing a difference to integration. Repeated fixed placements measure numerical repeatability. They cannot establish accuracy on hardware or generalization to new placements.
+The comparison rejects different checkpoint hashes, initial poses, runtime object masses, action modes, seeds and controller settings. Lost and gained counts refer to the same world indices in the first file. The separate fault column covers pairs with a fault in either run. Inspect which event first changes as the step is refined. Check convergence of the fine-step runs and review their motion audits before attributing a difference to integration. Repeated fixed placements measure numerical repeatability. They cannot establish accuracy on hardware or generalization to new placements.
 
 ## Fixtures and scoring
 
@@ -74,6 +74,8 @@ scripts/experiments/trossen_lbm.sh test
 ### Shared OXO board
 
 BoardPick in the dish rack and Fruit Transfer reference the same TRI OXO plastic cutting board hull. Its dimensions are 376 × 265 × 12.75 mm. The source SDF assigns 69.7 g and friction 0.15. Check the mass against the physical lab board before hardware use. The previous BoardPick box used a density estimate of about 946 g for the whole board.
+
+For a separate mass sensitivity check, use the same Fruit Transfer checkpoint with and without `--board_mass_kg 0.945516` on the evaluation command. The probe scales inertia proportionally and records the actual masses. The resolution comparison rejects mixed masses. This option is unavailable for training.
 
 The upright USD references the original hull and rotates the principal axes with it. BoardPick keeps its centred frame with the long edge horizontal and the short edge vertical. The grasp test uses the new thickness. When loading legacy BoardPick starts, the two carriages accommodate the extra thickness and the board centre rises 0.5 mm to keep the lower edge on the wire supports. The three LBM tasks never use those recordings.
 
