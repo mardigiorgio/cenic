@@ -69,12 +69,26 @@ class RimProgress(hang.best_progress):
     _measures = {**hang.best_progress._measures, "reach": upper_rim}
 
 
+def inner_clearance(pads):
+    """The pad closest to the cup axis limits the space left for the kiwi."""
+    radii = torch.linalg.vector_norm(pads[:, :, :2], dim=2)
+    inner = torch.where((radii[:, 0] < radii[:, 1])[:, None], pads[:, 0], pads[:, 1])
+    depth = RIM - inner[:, 2]
+    # A few millimetres help the clamp hold. Beyond the lip the pad
+    # obstructs progressively more of the bore, even at perfect aim.
+    error = (depth - 0.014).clamp_min(0) + (0.006 - depth).clamp_min(0)
+    return depth, torch.exp(-error / 0.017)
+
+
 def pour_alignment(miss, tilt, outlet):
     """Support useful tilt over the receiver. A faraway inversion earns little."""
     closeness = torch.exp(-miss / 0.18)
     rotation = (tilt / math.radians(125)).clamp_max(1.0)
     invert = ((tilt - math.radians(75)) / math.radians(50)).clamp(0, 1)
-    return (44 + 49 * rotation + 62 * invert + 26 * outlet * rotation) * closeness + 15 * torch.exp(-miss / 0.045)
+    # Keep a broad approach signal for a new grasp. An inverted cup
+    # with the fruit jammed against a finger is a poor way to pour.
+    aim = (26 + 24 * rotation + 12 * invert) * closeness + 8 * torch.exp(-miss / 0.045)
+    return aim + (52 * rotation + 60 * invert) * outlet * closeness
 
 
 class PourLift(EpisodeTerm):
@@ -99,6 +113,9 @@ class PourLift(EpisodeTerm):
         "best_drain",
         "exit_error_m",
         "pour_travel_m",
+        "shallow_lift",
+        "pinch_depth_mm",
+        "free_outlet",
     )
 
     def __init__(self, cfg, env):
@@ -146,17 +163,24 @@ class PourLift(EpisodeTerm):
         # finger should be on the high side so the low side is a clear outlet.
         pads = rig_pick.pad_positions(env)
         pinch = pads.mean(dim=1)
-        depth = RIM - pinch[:, 2]
-        shallow = torch.exp(-((depth - 0.017) / 0.016).square())
+        depth, space = inner_clearance(pads)
+        first = self.buffer("pinch_depth")
+        first[:] = torch.where((first == 0) & lifted & inside, depth * 1000, first)
+        shallow = self.latch("shallow_lift", lifted & inside & (space > 0.70))
         contact = touching(env, "pad_fruit", 0.08)
         clear = (~contact).float()
         grip = lift * inside * valid
         gain = 12 * self.peak("grip", grip)
-        gain += 16 * self.peak("shallow", held * inside * shallow * clear * valid)
-        gain += 12 * self.peak("free", grip * clear)
+        gain += 14 * self.peak("shallow", held * inside * space * clear * valid)
+        # Assess clearance again under load. A transient shallow contact
+        # while plunging into the fruit is not a viable pouring grip.
+        gain += 48 * self.peak("clearance", grip * space)
+        gain += 10 * self.peak("free", grip * clear)
         sq = pose(env, "object")[1]
         uphill = ((axis(sq, 0)[:, 2] * pinch[:, 0] + axis(sq, 1)[:, 2] * pinch[:, 1]) / 0.035).clamp(-1, 1)
-        outlet = (0.5 + 0.5 * uphill) * (0.45 + 0.55 * clear)
+        # Prefer a clear downhill half of the rim. Preserve part of the
+        # score if the fruit brushes the pad on the way through.
+        outlet = (0.15 + 0.85 * space) * (0.5 + 0.5 * uphill) * (0.65 + 0.35 * clear)
 
         # Use the live receiver and the projected exit, without a prescribed
         # wrist orientation, target pose, or motion schedule. A first passage
@@ -172,6 +196,7 @@ class PourLift(EpisodeTerm):
         tilted = self.latch("tilted", carrying & (tilt > math.radians(70)))
         steep = self.latch("steep", carrying & (tilt > math.radians(110)))
         pinned = self.latch("pinned", carrying & contact)
+        free = self.latch("free_outlet", carrying & (tilt > 1.1) & (outlet > 0.55))
         score = pour_alignment(miss, tilt, outlet)
         # Keep part of the approach credit at risk while travelling. The
         # first valid exit locks it in so taking the shot remains worthwhile.
@@ -187,8 +212,8 @@ class PourLift(EpisodeTerm):
         through = ((src[:, 2] - 0.050) / (RIM - 0.050)).clamp(0, 1)
         drain = through * pouring * (tilt > 1.1)
         self.peak("drain", drain)
-        gain += 42 * self.peak("outward", drain * closeness)
-        gain += 24 * self.peak("exit", (out & valid) * closeness)
+        gain += 84 * self.peak("outward", drain * (0.25 + 0.75 * closeness))
+        gain += 52 * self.peak("exit", (out & valid) * (0.35 + 0.65 * closeness))
         prev = self.buffer("lip", width=3)
         moving = self.buffer("moving", torch.bool)
         step = norm(lip - prev)
@@ -231,6 +256,9 @@ class PourLift(EpisodeTerm):
             self.best["drain"],
             0.5 - self.best["near"],
             self.buffer("travel"),
+            shallow,
+            first,
+            free,
         )
         return safe(gain) / env.step_dt
 

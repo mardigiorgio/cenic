@@ -526,3 +526,15 @@ def test_an_oblique_load_under_the_board_scores_above_glancing_contact():
     )
     assert pivot[0] > 4 * pivot[1] > 0
     assert pivot[2:].sum() == 0
+
+
+def test_pour_scores_the_inner_pad_under_load_and_preserves_symmetry():
+    pads = torch.tensor([[[0.042, 0, 0.082], [0.031, 0, 0.086]], [[0.042, 0, 0.082], [0.031, 0, 0.053]]])
+    depth, space = pour.inner_clearance(pads)
+    assert depth[0] < 0.012 and depth[1] > 0.044
+    assert space[0] > 5 * space[1]
+    assert torch.equal(pour.inner_clearance(pads.flip(1))[1], space)
+    # A partly tipped open outlet must already be worth more than a
+    # blocked inversion over the receiver. The latter is a local optimum.
+    score = pour.pour_alignment(torch.zeros(2), torch.deg2rad(torch.tensor([105.0, 135.0])), space)
+    assert score[0] > score[1]
