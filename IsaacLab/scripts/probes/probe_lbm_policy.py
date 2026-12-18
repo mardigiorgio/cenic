@@ -7,6 +7,7 @@ controller, delay in seconds, materials, solver and initial placement.
 """
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -93,7 +94,9 @@ def main():
     from isaaclab_tasks.utils.physics_presets import apply_solver_choice
     from isaaclab_tasks.utils.rig_motion import check_training_motion, motion_contract
 
+    checkpoint_sha = None
     if args.checkpoint:
+        checkpoint_sha = hashlib.sha256(args.checkpoint.read_bytes()).hexdigest()
         profile = json.loads(args.checkpoint.with_name("rig_motion.json").read_text())
         task = json.loads(args.checkpoint.with_name("run.json").read_text())["task"]
         if task != args.task:
@@ -152,6 +155,12 @@ def main():
             faults = torch.zeros_like(alive)
             joint_ids = u.action_manager.get_term("arm_action")._joint_ids
             start = {k: obj.data.root_pos_w.torch.clone() for k, obj in u.scene.rigid_objects.items()}
+            initial = hashlib.sha256()
+            for name, obj in sorted(u.scene.rigid_objects.items()):
+                initial.update(name.encode("utf-8"))
+                initial.update(obj.data.root_pos_w.torch.cpu().numpy().tobytes())
+                initial.update(obj.data.root_quat_w.torch.cpu().numpy().tobytes())
+            initial.update(u.scene["robot"].data.joint_pos.torch.cpu().numpy().tobytes())
             displacements = {k: torch.zeros(n, device=dev) for k in start}
             trace = {}
 
@@ -246,6 +255,8 @@ def main():
             report = {
                 "task": args.task,
                 "checkpoint": str(args.checkpoint) if args.checkpoint else None,
+                "checkpoint_sha256": checkpoint_sha,
+                "initial_pose_sha256": initial.hexdigest(),
                 "seed": args.seed,
                 "worlds": n,
                 "solver": args.solver,
@@ -261,7 +272,13 @@ def main():
             }
             if full and args.checkpoint:
                 report.update(
-                    successes=int((success & ~faults).sum()), success_rate=float((success & ~faults).float().mean())
+                    successes=int((success & ~faults).sum()),
+                    success_rate=float((success & ~faults).float().mean()),
+                    # Indexed by world so matching trials can be compared even
+                    # without a pose trace. Faults never count as success.
+                    outcomes="".join(
+                        "!" if f else "+" if s else "-" for s, f in zip(success.tolist(), faults.tolist(), strict=True)
+                    ),
                 )
             if args.trace:
                 args.trace.parent.mkdir(parents=True, exist_ok=True)

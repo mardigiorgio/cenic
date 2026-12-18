@@ -45,10 +45,11 @@ LBM_SUBSTEPS=15 scripts/experiments/trossen_lbm.sh eval --output /tmp/k15.json
 LBM_SUBSTEPS=30 scripts/experiments/trossen_lbm.sh eval --output /tmp/k30.json
 LBM_SUBSTEPS=60 scripts/experiments/trossen_lbm.sh eval --output /tmp/k60.json
 SOLVER=icf-adaptive LBM_SUBSTEPS=15 scripts/experiments/trossen_lbm.sh eval --output /tmp/adaptive.json
+../.venv/bin/python scripts/probes/compare_lbm_results.py /tmp/k15.json /tmp/k30.json /tmp/k60.json /tmp/adaptive.json
 unset TASK CKPT NUM_ENVS
 ```
 
-Inspect which event first changes as the step is refined. Check convergence of the fine-step runs and review their motion audits before attributing a difference to integration. Repeated fixed placements measure numerical repeatability. They cannot establish accuracy on hardware or generalization to new placements.
+The comparison rejects different checkpoint hashes, initial poses, action modes, seeds and controller settings. Lost and gained counts refer to the same world indices in the first file. The separate fault column covers pairs with a fault in either run. Inspect which event first changes as the step is refined. Check convergence of the fine-step runs and review their motion audits before attributing a difference to integration. Repeated fixed placements measure numerical repeatability. They cannot establish accuracy on hardware or generalization to new placements.
 
 ## Fixtures and scoring
 

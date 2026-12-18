@@ -245,3 +245,36 @@ def test_shallow_pinch_preferred_to_pressing_the_payload(monkeypatch):
     )
     high, deep = pour.upper_rim(None, pour.RIM, 0.04)
     assert high > 2 * deep
+
+
+def test_comparison_checks_matching_inputs_and_separates_faults():
+    import importlib.util
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[6]
+    spec = importlib.util.spec_from_file_location("compare", root / "scripts/probes/compare_lbm_results.py")
+    compare = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(compare)
+    row = dict(
+        task="PourHang",
+        seed=3,
+        worlds=5,
+        steps=960,
+        checkpoint_sha256="a",
+        initial_pose_sha256="b",
+        sampled=False,
+        full_episode=True,
+        solver="icf",
+        motion_audit={"passed": False},
+        metrics={},
+        successes=2,
+        faults=1,
+        outcomes="++--!",
+        motion={"physics_dt": 1 / 450, "decimation": 15, "period_s": 1 / 30},
+    )
+    other = dict(row, outcomes="!-++-", motion={"physics_dt": 1 / 900, "decimation": 30, "period_s": 1 / 30})
+    tally = compare.compare(row, other)
+    assert (tally["success_to_miss"], tally["miss_to_success"], tally["either_fault"]) == (1, 2, 2)
+    for field in ("seed", "steps", "worlds", "initial_pose_sha256", "checkpoint_sha256", "sampled", "full_episode"):
+        with pytest.raises(ValueError):
+            compare.compare(row, dict(other, **{field: not other[field]}))
