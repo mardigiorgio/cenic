@@ -417,6 +417,50 @@ class DiscoveryTest(unittest.TestCase):
         self.assertAlmostEqual(self.env.extras["log"]["Metrics/deep_entry"], 2 / 3)
         self.assertAlmostEqual(self.env.extras["log"]["Metrics/released_on_branch"], 2 / 3)
 
+    def test_gripper_feedback_continues_past_a_noisy_maximum_and_cannot_be_farmed(self):
+        self.terms["carry_insert"] = State(func=self.carry)
+        reward = hang.insertion_progress(State(), self.env)
+        grip = State(
+            cfg=State(binary=True, binary_latch=0.65),
+            raw_actions=torch.full((3, 2), 0.6),
+            _closed=torch.ones(3, 1, dtype=torch.bool),
+        )
+        self.env.action_manager = State(get_term=lambda name: grip)
+        force = torch.ones(3, 2)
+
+        def score():
+            with patch.object(hang, "_pad_force_mags", return_value=force):
+                return reward(self.env, "pads", 0.01, 0.012, (0.0, 0.0, 0.0), opening_reward=48.0) * self.env.step_dt
+
+        self.assertFalse(score().any())
+        self.term.engaged.fill_(True)
+        self.term.depth_m[:] = torch.tensor([0.001, 0.012, 0.020])
+        self.term.tree_outside[1] = True
+        self.env.reset_terminated[2] = True
+        self.assertFalse(score().any())
+        self.assertTrue((reward._release_remaining == 1).all())
+        self.term.tree_outside.zero_()
+        self.env.reset_terminated.zero_()
+        self.term.depth_m.fill_(0.014)
+        total = score()
+        grip.raw_actions[:, :] = torch.tensor([[-0.25], [0.0], [0.25]])
+        feedback = score()
+        self.assertTrue(0.0 < feedback[0] < feedback[1] < feedback[2])
+        total += feedback
+        grip._closed[0] = False
+        force[0].zero_()
+        total += score()
+        self.assertEqual(reward._release_remaining[0], 0)
+        for _ in range(200):
+            total += score()
+        self.assertTrue((total <= 48.0).all())
+        self.assertGreater(total[0], total[2])
+        self.assertLess(total[2], 0.65 * 48.0)
+        self.assertEqual(score()[0], 0)
+        reward.reset(torch.tensor([0]))
+        self.assertAlmostEqual(float(score()[0]), 48.0, places=4)
+        self.assertFalse((reward._release_remaining > 0.001).any())
+
     def test_recent_grip_required(self):
         self.advance()
         self.held[:] = 0

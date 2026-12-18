@@ -311,6 +311,7 @@ their own handover and reset conventions.
 | Carry | 8 + 72 | Retain clearance, bring the handle to the exposed tip and align the opening with the projected branch cylinder |
 | Retained insertion | 30 + 20 | Advance the handle over the tip through 6 mm and increase insertion depth up to 2 cm |
 | Best attempt | 30 + 36 + 24 | Improve alignment, reach 12 mm of clean insertion and open the hand while threaded |
+| Opening at depth | 48 | Request opening while seated, then clear both pads |
 | Settling | 20 + 20 | Extend the longest continuous released hang and the longest simultaneous hang at home, each up to 30 steps |
 
 Approach and pickup pay only for new bests. Carry pays the signed change in
@@ -334,8 +335,17 @@ depth and release reached in this episode. The release score scales with
 current insertion depth, up to 12 mm. An opening request inside the latch
 deadband can earn at most 6 points. Opening the latch brings the total to
 12, and both pads clearing the mug brings it to 24. Repeated attempts at the
-same depth and opening earn no additional points. The tree motion cost
-still saturates at 20 points. In slow from-home PPO and evaluation, tilt past
+same depth and opening earn no additional best-attempt points.
+
+A separate 48-point allowance gives feedback on each opening request while
+the peg is at least 12 mm through the handle and the tree is within limits.
+At 30 Hz, each qualifying step spends 1/18 of the remaining allowance.
+A closed latch can earn at most 65% of the amount spent. An open latch earns
+80% while a pad still touches the mug. Clearing both pads while open earns
+the entire remainder. Withdrawing and reinserting cannot refill the allowance.
+The gripper still uses the rig's opening and closing thresholds.
+
+The tree motion cost still saturates at 20 points. In slow from-home PPO and evaluation, tilt past
 0.17 rad or slide over 5 cm no longer ends an episode. While outside either
 limit, the mug cannot gain carry or insertion credit and the hang and home
 hold counters reset. After recovery, a retained insertion can earn credit

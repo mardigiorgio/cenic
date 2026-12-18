@@ -805,6 +805,7 @@ class TrossenMugHangStdEnvCfg(TrossenMugHangEnvCfg):
                     "threshold": _HELD["threshold"],
                     "depth_m": 0.012,
                     "weights": (30.0, 36.0, 24.0),
+                    "opening_reward": 48.0,
                 },
                 weight=1.0,
             )

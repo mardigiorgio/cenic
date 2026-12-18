@@ -678,6 +678,7 @@ class insertion_progress(ManagerTermBase):
         super().__init__(cfg, env)
         self._best = torch.zeros(env.num_envs, 3, device=env.device)
         self._finished = torch.zeros_like(self._best)
+        self._release_remaining = torch.ones(env.num_envs, device=env.device)
         self._seen = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
         self._started = torch.zeros_like(self._seen)
 
@@ -685,6 +686,7 @@ class insertion_progress(ManagerTermBase):
         ids = slice(None) if env_ids is None else env_ids
         self._finished[ids] = self._best[ids]
         self._best[ids] = 0.0
+        self._release_remaining[ids] = 1.0
         self._seen[ids] = self._started[ids]
         self._started[ids] = False
         count = self._seen.sum().clamp_min(1)
@@ -693,7 +695,15 @@ class insertion_progress(ManagerTermBase):
         log["Metrics/deep_entry"] = float((depth >= 1.0).sum() / count)
         log["Metrics/released_on_branch"] = float((release >= 1.0).sum() / count)
 
-    def __call__(self, env, sensor_name: str, threshold: float, depth_m: float, weights: tuple[float, float, float]):
+    def __call__(
+        self,
+        env,
+        sensor_name: str,
+        threshold: float,
+        depth_m: float,
+        weights: tuple[float, float, float],
+        opening_reward: float = 0.0,
+    ):
         entry = env.reward_manager.get_term_cfg("progress").func
         carry = env.reward_manager.get_term_cfg("carry_insert").func
         lifted = env.reward_manager.get_term_cfg("lifted").func.current >= 1
@@ -720,7 +730,22 @@ class insertion_progress(ManagerTermBase):
         gain = torch.where(valid[:, None], (values - self._best).clamp_min(0.0), 0.0)
         self._best += gain
         self._started.fill_(True)
-        return (gain * _geometry_like(weights, gain)).sum(dim=1) / env.step_dt
+        reward = (gain * _geometry_like(weights, gain)).sum(dim=1)
+        if opening_reward and grip.cfg.binary:
+            # The first noisy maximum can mask every subsequent improvement in the mean.
+            # Score each request while fully seated, with a finite allowance per episode.
+            # Spending depends on seating alone, so repeated small requests cannot extend it.
+            ready = valid & entry.engaged & (seated >= 1.0)
+            cleared = opened & released
+            share = torch.where(cleared, 1.0, env.step_dt / 0.6)
+            spent = torch.where(ready, self._release_remaining * share, 0.0)
+            self._release_remaining -= spent
+            # Leave a gap between a near-threshold request, an opened latch and free pads.
+            # The policy still supplies every action and can release at any time.
+            request = grip.raw_actions.mean(dim=1) / opening
+            signal = torch.where(opened, 0.8 + 0.2 * released, 0.65 * torch.sigmoid(4 * request - 1))
+            reward += opening_reward * spent * signal
+        return reward / env.step_dt
 
 
 def approach_overspeed(
