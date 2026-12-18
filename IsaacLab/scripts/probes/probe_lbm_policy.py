@@ -98,6 +98,7 @@ def main():
 
     from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper, filter_unsupported_rsl_rl_kwargs
 
+    from isaaclab_tasks.contrib.trossen_lbm.geometry import check_geometry
     from isaaclab_tasks.utils.hydra import resolve_task_config
     from isaaclab_tasks.utils.physics_presets import apply_solver_choice
     from isaaclab_tasks.utils.rig_motion import check_training_motion, motion_contract
@@ -152,6 +153,7 @@ def main():
         try:
             u = env.unwrapped
             dev = u.device
+            geometry = check_geometry(u.scene)
             vec = RslRlVecEnvWrapper(env)
             if args.checkpoint:
                 runner = OnPolicyRunner(
@@ -290,6 +292,7 @@ def main():
                 "checkpoint_sha256": checkpoint_sha,
                 "initial_pose_sha256": initial.hexdigest(),
                 "mass_kg": masses,
+                **geometry,
                 "seed": args.seed,
                 "worlds": n,
                 "solver": args.solver,

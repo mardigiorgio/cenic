@@ -43,7 +43,10 @@ def measure(path):
         or report["motion_audit"]["max_command_rad_s"] != 0
     ):
         raise ValueError(f"Expected an idle, fault-free utensil fixture at {path}")
-    fixed = {key: report[key] for key in ("task", "seed", "worlds", "initial_pose_sha256", "mass_kg", "steps")}
+    fixed = {
+        key: report[key]
+        for key in ("task", "seed", "worlds", "initial_pose_sha256", "geometry_sha256", "mass_kg", "steps")
+    }
     motion = report["motion"].copy()
     k = motion.pop("decimation")
     dt = motion.pop("physics_dt")
@@ -76,7 +79,7 @@ def main():
     for path in args.reports:
         fixed, row, tips = measure(path)
         if trial is not None and fixed != trial:
-            raise ValueError("The initial poses, masses, controller, horizon, seed and worlds must match")
+            raise ValueError("Initial poses, hulls, masses, controller, horizon, seed and worlds must match")
         trial = fixed
         rows.append(row)
         positions.append(tips)

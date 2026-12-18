@@ -263,6 +263,7 @@ def test_comparison_checks_matching_inputs_and_separates_faults():
         steps=960,
         checkpoint_sha256="a",
         initial_pose_sha256="b",
+        geometry_sha256="c",
         mass_kg={"object": 0.0697},
         sampled=False,
         full_episode=True,
@@ -282,6 +283,7 @@ def test_comparison_checks_matching_inputs_and_separates_faults():
         "steps",
         "worlds",
         "initial_pose_sha256",
+        "geometry_sha256",
         "checkpoint_sha256",
         "sampled",
         "full_episode",
@@ -441,3 +443,18 @@ def test_newton_keeps_the_gripping_surfaces_and_rolling_hulls():
             if prim.IsA(UsdGeom.Mesh):
                 cap = prim.GetAttribute("newton:maxHullVertices")
                 assert len(UsdGeom.Mesh(prim).GetPointsAttr().Get()) <= (cap.Get() if cap else 64)
+
+
+def test_hull_check_detects_a_cut_corner_without_relying_on_vertex_count():
+    import itertools
+
+    import numpy as np
+
+    from isaaclab_tasks.contrib.trossen_lbm.geometry import outside_distance
+
+    cube = 0.01 * np.array(list(itertools.product([0.0, 1.0], repeat=3)))
+    cut = cube.copy()
+    cut[-1] = [0.01, 0.01, 0.009]
+    assert outside_distance(cut, cube) < 1e-9
+    assert outside_distance(cube, cut) > 0.0009
+    assert outside_distance(cube, cube[::-1]) < 1e-9

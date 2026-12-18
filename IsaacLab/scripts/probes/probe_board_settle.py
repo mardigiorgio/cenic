@@ -57,6 +57,7 @@ def main() -> int:
 
     from isaaclab.utils.math import quat_apply
 
+    from isaaclab_tasks.contrib.trossen_lbm.geometry import check_geometry
     from isaaclab_tasks.contrib.trossen_plate_rack.trossen_plate_rack_env_cfg import (
         BOARD_RACK_POS as RACK_POS,
     )
@@ -84,6 +85,7 @@ def main() -> int:
         u = env.unwrapped
         obj = u.scene["object"]
         env.reset()
+        geometry = check_geometry(u.scene)
         origins = u.scene.env_origins
         spawn = torch.tensor(BOARD_SPAWN, device=u.device)
         zero = torch.zeros(n, u.action_manager.total_action_dim, device=u.device)
@@ -162,6 +164,7 @@ def main() -> int:
             "board_size_m": list(BOARD_SIZE),
             "board_mass_kg": float(obj.data.default_mass.torch[0].sum()) if hasattr(obj.data, "default_mass") else None,
             "slot_in_rack": list(BOARD_SLOT_IN_RACK),
+            **geometry,
             "finite_worlds": int(finite.sum()),
             "reset_worlds": int(reset.sum()),
             "in_slot_worlds": int(in_slot.sum()),
