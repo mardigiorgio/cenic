@@ -34,18 +34,29 @@ def edge_access(here, forward, outward):
     # A vertical finger can get very close while leaning on the edge. Credit
     # available insertion length at the current finger angle. The nearest
     # unobstructed approach is around the exposed corner of the board.
-    lower = torch.hypot(lateral, height + 0.026)
+    lower = torch.hypot(lateral, height + 0.024)
     edge_dist = torch.hypot(depth + 0.012, lower)
     engagement = torch.hypot(depth - 0.021, lower)
     below = (height < -0.004) & (height > -0.076)
-    under = below & (depth > 0.008) & (depth < 0.070) & (lateral < 0.09)
+    under = below & (depth > 0.0) & (depth < 0.070) & (lateral < 0.09)
     access = 0.30 * torch.exp(-edge_dist / 0.21) + 0.70 * torch.exp(-edge_dist / 0.058)
     # With 20 mm of pad beneath the board a 40-degree approach puts
     # the back of the finger through the edge. Reward a shallow approach,
     # even while still outside. A finger pushing on the end has little leverage.
-    shallow = alignment.pow(10)
-    insertion = torch.exp(-engagement / 0.041) * below * ((depth + 0.005) / 0.025).clamp(0, 1)
-    return access * (0.20 * alignment + 0.80 * shallow), insertion * (0.20 + 0.80 * shallow), under
+    # The coarse term stays linear in alignment so a steep approach
+    # can improve before any contact. Only the load-bearing bonus needs
+    # the finger to fit along the underside.
+    insertion = torch.exp(-engagement / 0.035) * below * ((depth + 0.015) / 0.030).clamp(0, 1)
+    return access * alignment, insertion, under
+
+
+def leverage(here, cosine):
+    """Reward horizontal room under the edge for a complete pad to lift it."""
+    depth = BOARD_HALF - here[:, 0]
+    height = here[:, 2]
+    inset = ((depth + 0.003) / 0.027).clamp(0, 1)
+    underneath = (height < -0.004) & (depth < 0.07) & (here[:, 1].abs() < 0.14)
+    return inset * underneath * cosine.clamp(0, 1).pow(7) * torch.exp(-(height + 0.022).abs() / 0.036)
 
 
 def fruit_obs(env):
@@ -57,8 +68,6 @@ def fruit_obs(env):
         axis(q, 0),
         axis(q),
         local(env, "object", finger),
-        finger_axis(env),
-        env.scene["object"].data.root_lin_vel_w.torch,
         target - board,
         axis(bq, 0),
         axis(bq),
@@ -181,17 +190,18 @@ class TransferReward(EpisodeTerm):
         controlled = manipulation & touched & valid & (axis(q)[:, 2] > 0.7)
         lifted = self.latch("lifted", controlled & (rise > 0.015))
         tilted = self.latch("tilted", lifted & valid & (slope > 0.055))
-        gain = self.peak("approach", 22 * torch.exp(-reach / 0.24) + 16 * torch.exp(-reach / 0.052))
-        gain += 54 * self.peak("clearance", access * valid)
-        gain += 42 * self.peak("below", insertion * centered * valid)
-        gain += 14 * self.peak("load", (supported & under & valid) * centered)
-        gain += 6 * self.peak("contact", (valid & manipulation) * centered)
+        gain = self.peak("approach", 24 * torch.exp(-reach / 0.24) + 24 * torch.exp(-reach / 0.045))
+        gain += 34 * self.peak("clearance", access * valid)
+        gain += 24 * self.peak("below", insertion * valid)
+        gain += 10 * self.peak("load", (supported & under & valid).float())
+        gain += 12 * self.peak("contact", (valid & manipulation).float())
+        gain += 42 * self.peak("lever", leverage(here, cosine) * centered * valid)
         gain += 38 * self.peak("raise", controlled * lift)
         gain += 35 * self.peak("pitch", controlled * (slope / 0.28).clamp(0, 1))
         gain += 22 * self.peak("pivot", controlled * (rise / 0.018).clamp(0, 1) * centered)
         self.peak("angle", torch.asin(slope.clamp(0, 1)).rad2deg() * controlled)
         gain -= 18 * self.peak("penalty", direct.float() + tipped.float())
-        gain -= 18 * self.peak("drift", ((slide - 0.012) / 0.045).clamp(0, 1))
+        gain -= 14 * self.peak("drift", ((slide - 0.012) / 0.070).clamp(0, 1))
 
         rolls, seated = [], []
         spin_axis = -axis(q, 1)

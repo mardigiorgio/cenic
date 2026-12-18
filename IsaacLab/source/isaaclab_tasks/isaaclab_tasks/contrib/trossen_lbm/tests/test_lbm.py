@@ -342,9 +342,10 @@ def test_fruit_rewards_shallow_insertion_over_edge_pushing():
     forward = torch.tensor([[0.0, -1.0, 0.0], [0.0, -0.8, -0.6], [0.0, -1.0, 0.0]])
     here = torch.tensor([[0.112, 0, -0.026], [0.112, 0, -0.026], [0.131, 0, -0.026]])
     access, insertion, under = fruit.edge_access(here, forward, outward)
-    assert insertion[0] > 2 * insertion[1:].amax()
-    assert access[0] > 2 * access[1]
-    assert under.tolist() == [True, True, False]
+    lift = fruit.leverage(here, -(forward * outward).sum(dim=1))
+    assert lift[0] > 2 * lift[1:].amax()
+    assert insertion[0] > insertion[2] and access[0] > access[1]
+    assert under.all()
 
 
 def test_sort_approach_does_not_pay_twice_for_sweeping_the_handles():
