@@ -255,7 +255,8 @@ def main() -> int:  # noqa: C901
             ev.mug_mass.params["mass_distribution_params"] = (1.1, 1.1)
         report["tree_mass_scale"] = tree_mass
         # The tree's tilt and shift are measured, not terminated on, so a disturbed tree stays observable.
-        env_cfg.terminations.tree_toppled.params = {"max_tilt": 100.0, "max_shift": 100.0}
+        if env_cfg.terminations.tree_toppled is not None:
+            env_cfg.terminations.tree_toppled.params = {"max_tilt": 100.0, "max_shift": 100.0}
         env_cfg.scene.arm_tree_contact = NewtonContactSensorCfg(
             prim_path="{ENV_REGEX_NS}/Robot/follower_left_.*",
             filter_shape_prim_expr=["{ENV_REGEX_NS}/MugTree/collisions_.*/.*"],

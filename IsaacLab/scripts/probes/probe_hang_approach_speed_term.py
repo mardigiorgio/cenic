@@ -193,8 +193,8 @@ def main() -> int:
         env_cfg.events.reset_held_start.params["fraction"] = 1.0
         env_cfg.events.reset_held_start.params["trajectory"] = starts
         env_cfg.episode_length_s = 600.0
-        env_cfg.terminations.tree_toppled.params["max_tilt"] = 1.0e3
-        env_cfg.terminations.tree_toppled.params["max_shift"] = 1.0e3
+        if env_cfg.terminations.tree_toppled is not None:
+            env_cfg.terminations.tree_toppled.params.update(max_tilt=1.0e3, max_shift=1.0e3)
         env = gym.make(args_cli.task, cfg=env_cfg)
         u = env.unwrapped
         dev = u.device

@@ -113,8 +113,8 @@ def main() -> int:
         # the tree at its end-of-schedule weight and no limit on it: a mug that hits it is filmed, not cut
         mass_params = env_cfg.events.tree_mass.params
         mass_params["start_range"] = tuple(mass_params["end_range"])
-        env_cfg.terminations.tree_toppled.params["max_tilt"] = 1.0e3
-        env_cfg.terminations.tree_toppled.params["max_shift"] = 1.0e3
+        if env_cfg.terminations.tree_toppled is not None:
+            env_cfg.terminations.tree_toppled.params.update(max_tilt=1.0e3, max_shift=1.0e3)
 
         dt = float(env_cfg.sim.dt * env_cfg.decimation)
         lead = int(round(args_cli.lead_in_s / dt))

@@ -182,7 +182,12 @@ def main() -> int:  # noqa: C901
         TREE_POS,
         TREE_YAW_DEG,
     )
-    from isaaclab_tasks.contrib.trossen_mug_tree.trossen_sim2real_cfg import HANG_HELD_STARTS_PATH, TREE_MASS_SCALE
+    from isaaclab_tasks.contrib.trossen_mug_tree.trossen_sim2real_cfg import (
+        HANG_HELD_STARTS_PATH,
+        HANG_TREE_SHIFT_LIMIT,
+        HANG_TREE_TILT_LIMIT,
+        TREE_MASS_SCALE,
+    )
     from isaaclab_tasks.utils.hydra import resolve_task_config
     from isaaclab_tasks.utils.physics_presets import apply_solver_choice
 
@@ -265,8 +270,11 @@ def main() -> int:  # noqa: C901
         ev.reset_held_start.params["fraction"] = 0.0
         ev.tree_mass.params["start_range"] = tuple(TREE_MASS_SCALE)
         ev.tree_mass.params["end_range"] = tuple(TREE_MASS_SCALE)
-        topple = dict(env_cfg.terminations.tree_toppled.params)
-        env_cfg.terminations.tree_toppled.params = {"max_tilt": 100.0, "max_shift": 100.0}
+        if env_cfg.terminations.tree_toppled is None:
+            topple = {"max_tilt": HANG_TREE_TILT_LIMIT, "max_shift": HANG_TREE_SHIFT_LIMIT}
+        else:
+            topple = dict(env_cfg.terminations.tree_toppled.params)
+            env_cfg.terminations.tree_toppled.params = {"max_tilt": 100.0, "max_shift": 100.0}
         env_cfg.scene.arm_tree_contact = NewtonContactSensorCfg(
             prim_path="{ENV_REGEX_NS}/Robot/follower_left_.*",
             filter_shape_prim_expr=["{ENV_REGEX_NS}/MugTree/collisions_.*/.*"],

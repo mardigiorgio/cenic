@@ -97,8 +97,8 @@ def main() -> int:
         env_cfg.curriculum = None
         env_cfg.sim.visualizer_cfgs = []
         env_cfg.episode_length_s = 600.0
-        env_cfg.terminations.tree_toppled.params["max_tilt"] = 1.0e3
-        env_cfg.terminations.tree_toppled.params["max_shift"] = 1.0e3
+        if env_cfg.terminations.tree_toppled is not None:
+            env_cfg.terminations.tree_toppled.params.update(max_tilt=1.0e3, max_shift=1.0e3)
         mass_params = env_cfg.events.tree_mass.params
         mass_params["end_range"] = tuple(mass_params["start_range"])
         table_z = float(env_cfg.scene.object.init_state.pos[2])

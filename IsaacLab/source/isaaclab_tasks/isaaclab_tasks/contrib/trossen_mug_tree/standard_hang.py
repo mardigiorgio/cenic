@@ -40,7 +40,9 @@ from .mdp import (
     branch_frame,
     branch_through_handle,
     handle_crossing,
+    tree_moved,
     tree_tilt,
+    tree_toppled,
 )
 
 if TYPE_CHECKING:
@@ -402,7 +404,7 @@ class discovery_tree_motion(std.free_body_path):
     """Charge every push with diminishing marginal cost, up to a fixed amount per episode.
 
     For cumulative path L and initial slope k the charge is C * (1 - exp(-k * L / C)).
-    A failed insertion can still beat inaction. The tilt and shift terminations remain in force.
+    The teacher can recover from a lean or slide without resetting the episode.
     """
 
     def __init__(self, cfg, env):
@@ -437,9 +439,13 @@ class thread_discovery(ManagerTermBase):
         self._recent = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)
         self._armed = torch.zeros_like(self._recent, dtype=torch.bool)
         self._depth = torch.zeros(env.num_envs, device=env.device)
+        self._paid = torch.zeros_like(self._depth)
+        # Reuse the original placement-relative test as a measurement, outside the termination manager.
+        self._limit = tree_moved(cfg, env) if getattr(cfg, "params", {}).get("tree_limits") else None
         self.inserted = torch.zeros_like(self._armed)
         self.engaged = torch.zeros_like(self._armed)  # unbroken thread since a valid entry
-        # Retain these two samples across auto-reset for the policy probe.
+        # Retain these samples across auto-reset for the policy probe.
+        self.tree_outside = torch.zeros_like(self._armed)
         self.entered_now = torch.zeros_like(self._armed)
         self.threaded_now = torch.zeros_like(self._armed)
 
@@ -448,6 +454,9 @@ class thread_discovery(ManagerTermBase):
         self._recent[ids] = 0
         self._armed[ids] = False
         self._depth[ids] = 0.0
+        self._paid[ids] = 0.0
+        if self._limit is not None:
+            self._limit.reset(ids)
         self.inserted[ids] = False
         self.engaged[ids] = False
 
@@ -460,7 +469,15 @@ class thread_discovery(ManagerTermBase):
         entry_reward: float,
         depth_reward: float,
         depth_m: float,
+        tree_limits: dict | None = None,
+        shift_from_placement: bool = True,
     ):
+        tm = env.termination_manager
+        if tree_limits is not None:
+            measure = self._limit if shift_from_placement else tree_toppled
+            self.tree_outside[:] = measure(env, **tree_limits)
+        elif "tree_toppled" in tm.active_terms:
+            self.tree_outside[:] = tm.get_term("tree_toppled")
         threaded, station, direction, tip = handle_crossing(env, branch_base_env, branch_axis_env, s_range)
         self.live_tip.copy_(tip)
         self.direction.copy_(direction)
@@ -479,21 +496,24 @@ class thread_discovery(ManagerTermBase):
         valid = self._armed & threaded & (dy.abs() > 0.45) & (depth > 0.0)
         # Keep failed attempts in the probe's statistics, even on the terminal sample.
         failed = env.reset_terminated
-        tm = env.termination_manager
-        attempt = valid & ~self.inserted & (~failed | tm.get_term("tree_toppled"))
+        attempt = valid & ~self.inserted & (~failed | self.tree_outside)
         for name in ("robot_abnormal", "physics_diverged", "command_fault"):
             if name in tm.active_terms:
                 attempt &= ~tm.get_term(name)
         self.entered_now[:] = attempt
         valid &= ~failed
-        previous = entry_reward * self.engaged + depth_reward * self._depth
         self.engaged[:] = (self.engaged | valid) & threaded & ~failed
         # The attempt metric stays latched even if withdrawal costs all insertion credit.
         self.inserted |= valid
         fraction = torch.where(valid, (depth / depth_m).clamp(0.0, 1.0), 0.0)
         self._depth[:] = torch.where(self.engaged, torch.maximum(self._depth, fraction), 0.0)
         current = entry_reward * self.engaged + depth_reward * self._depth
-        return (current - previous) / env.step_dt
+        # An entry during a bump can still earn credit when the tree recovers.
+        # Withdrawal still cancels credit, even if the tree remains displaced.
+        current = torch.where(self.tree_outside, torch.minimum(current, self._paid), current)
+        delta = current - self._paid
+        self._paid.copy_(current)
+        return delta / env.step_dt
 
 
 def _loop_centre(env: ManagerBasedRLEnv) -> torch.Tensor:
@@ -556,6 +576,9 @@ class retained_carry(ManagerTermBase):
         grace = self._carrying & (lift == 0) & (entry._recent > 0) & ~env.reset_time_outs
         credit = torch.where(grace, self._credit, credit)
         credit = torch.where(entry.engaged, lift_reward + alignment_reward, credit)
+        # Pushing the tree over cannot improve the carry score. A brief excursion
+        # alone does not wipe out the previously earned approach credit.
+        credit = torch.where(entry.tree_outside, torch.minimum(credit, self._credit), credit)
         credit = torch.where(env.reset_terminated, 0.0, credit)
         gain = torch.where(self._first, 0.0, credit - self._credit)
 
@@ -753,7 +776,7 @@ class hung_released(ManagerTermBase):
         if cfg.params.get("require_entry"):
             # Reset events replace _held_started before reward terms reset. Capture the source and
             # outcomes on the reward step, then keep one finished episode per world for reporting.
-            self._episode = torch.zeros(env.num_envs, 6, dtype=torch.bool, device=env.device)
+            self._episode = torch.zeros(env.num_envs, 8, dtype=torch.bool, device=env.device)
             self.finished = torch.zeros_like(self._episode)
 
     def reset(self, env_ids=None):
@@ -766,7 +789,10 @@ class hung_released(ManagerTermBase):
             seen, practice = self.finished[:, :2].unbind(dim=1)
             groups = torch.stack((seen & ~practice, seen & practice)).float()
             rates = (groups @ self.finished[:, 2:].float()) / groups.sum(dim=1, keepdim=True).clamp_min(1)
-            names = ("thread_attempt", "thread_then_topple", "hang_success", "hung_and_home")
+            names = (
+                "thread_attempt", "thread_then_topple", "hang_success", "hung_and_home",
+                "tree_limit_exceeded", "tree_recovered",
+            )
             for prefix, values in zip(("", "practice_"), rates.tolist(), strict=True):
                 for name, value in zip(names, values, strict=True):
                     log[f"Metrics/{prefix}{name}"] = value
@@ -802,7 +828,7 @@ class hung_released(ManagerTermBase):
         upright = tree_tilt(env) < max_tree_tilt
         if require_entry:
             progress = env.reward_manager.get_term_cfg("progress").func
-            threaded = progress.engaged
+            threaded = progress.engaged & ~progress.tree_outside
         else:
             threaded = branch_through_handle(env, branch_base_env, branch_axis_env, s_range)
         hung = threaded & released & calm & on_tree & upright
@@ -823,9 +849,11 @@ class hung_released(ManagerTermBase):
             self._episode[:, 1] = getattr(env, "_held_started", False)
             attempted = progress.inserted | progress.entered_now
             self._episode[:, 2] = attempted
-            self._episode[:, 3] = attempted & env.termination_manager.get_term("tree_toppled")
+            self._episode[:, 3] |= attempted & progress.tree_outside
             self._episode[:, 4] = self._stable
             self._episode[:, 5] = self._home_stable
+            self._episode[:, 6] |= progress.tree_outside
+            self._episode[:, 7] = self._episode[:, 6] & ~progress.tree_outside & ~env.reset_terminated
         # In discovery mode both hang and home income start after a full continuous hold.
         self._holds = self._stable if require_entry else hung
         return self._holds.float()

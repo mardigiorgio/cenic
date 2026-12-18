@@ -314,15 +314,23 @@ Entry requires a clamped lift within the last three steps and crossing both
 the live tip and its previous location. A valid entry transfers support to the
 branch, so opening the hand preserves the full carry credit. Withdrawal loses
 entry and depth credit and requires a fresh insertion. The tree motion cost
-still saturates at 20 points and the tilt and shift limits still apply.
+still saturates at 20 points. In slow from-home PPO and evaluation, tilt past
+0.17 rad or slide over 5 cm no longer ends an episode. While outside either
+limit, the mug cannot gain carry or insertion credit and the hang and home
+hold counters reset. After recovery, a retained insertion can earn credit
+and the policy can start a fresh hold. Robot, command and physics faults
+still end the episode.
 
 The ongoing hang and home rewards start after 30 continuous steps of a
 supported, released, calm hang on an upright tree. They stop if the hang
 breaks. The arm must stay within 0.2 rad of home throughout the last second
 to complete the task. The training log reports `Metrics/thread_attempt`,
 `Metrics/thread_then_topple`, `Metrics/hang_success` and
-`Metrics/hung_and_home`. The first two include attempts that topple the
-tree on entry even though they earn no insertion reward.
+`Metrics/hung_and_home`. The historical `thread_then_topple` metric records
+a limit violation during or after an entry, even if the tree recovers.
+`Metrics/tree_limit_exceeded` counts episodes crossing either limit and
+`Metrics/tree_recovered` counts those back inside both limits at the end.
+Both rates use all completed episodes in the start group as the denominator.
 
 W&B videos show the mean action in world zero by default. The other worlds
 sample the policy. Check `Metrics/lift_rate` alongside `Metrics/drop_after_lift`,

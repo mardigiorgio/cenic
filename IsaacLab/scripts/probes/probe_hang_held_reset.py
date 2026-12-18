@@ -84,8 +84,8 @@ def main() -> int:
         if args_cli.tree_real_weight:
             mass_params = env_cfg.events.tree_mass.params
             mass_params["start_range"] = tuple(mass_params["end_range"])
-            env_cfg.terminations.tree_toppled.params["max_tilt"] = 1.0e3
-            env_cfg.terminations.tree_toppled.params["max_shift"] = 1.0e3
+            if env_cfg.terminations.tree_toppled is not None:
+                env_cfg.terminations.tree_toppled.params.update(max_tilt=1.0e3, max_shift=1.0e3)
         env = gym.make(args_cli.task, cfg=env_cfg)
         u = env.unwrapped
         dev = u.device

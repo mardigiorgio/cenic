@@ -26,7 +26,7 @@ The standard and Outcome tasks also report success_at_end, the number of first e
 hung and the arm stayed home for the final 30 policy steps. The slow profile evaluates through the step before
 timeout and gives the approach from home its own time.
 With discovery enabled, thread_attempt counts new entries, thread_then_topple counts those followed
-by a tree-limit termination, and stable_hang_at_end requires a final sustained hang. With --train_cfg
+by a tree-limit excursion, and stable_hang_at_end requires a final sustained hang. With --train_cfg
 the practice starts are reported separately from the table starts.
 
     ./isaaclab.sh -p scripts/probes/probe_hang_policy.py --checkpoint <model.pt> --solver icf-adaptive physics=newton
@@ -306,7 +306,10 @@ def main() -> int:
         if args_cli.shift_from_placement:
             from isaaclab_tasks.contrib.trossen_mug_tree import mdp as _tree_mdp  # noqa: PLC0415
 
-            env_cfg.terminations.tree_toppled.func = _tree_mdp.tree_moved
+            if env_cfg.terminations.tree_toppled is None:
+                env_cfg.rewards.progress.params["shift_from_placement"] = True
+            else:
+                env_cfg.terminations.tree_toppled.func = _tree_mdp.tree_moved
         if args_cli.tree_mass == "end":
             env_cfg.events.tree_mass.params["start_range"] = tuple(env_cfg.events.tree_mass.params["end_range"])
         if args_cli.tree_mass_kg is not None:
@@ -487,7 +490,9 @@ def main() -> int:
                         row = tally.setdefault(key, {"episodes": 0, "hung": 0})
                         row["episodes"] += 1
                         if discovery:
-                            _, _, attempt, fell, stable, home = hung_term.finished[e].tolist()
+                            _, _, attempt, fell, stable, home, outside, recovered = hung_term.finished[e].tolist()
+                            row["tree_limit_exceeded"] = row.get("tree_limit_exceeded", 0) + int(outside)
+                            row["tree_recovered"] = row.get("tree_recovered", 0) + int(recovered)
                             row["thread_attempt"] = row.get("thread_attempt", 0) + int(attempt)
                             row["thread_then_topple"] = row.get("thread_then_topple", 0) + int(fell)
                             row["hung"] += int(stable)
@@ -553,6 +558,8 @@ def main() -> int:
             ]
         alive = torch.ones(n, dtype=torch.bool, device=dev)
         attempted = torch.zeros_like(alive)
+        tree_exceeded = torch.zeros_like(alive)
+        after_entry = torch.zeros_like(alive)
         ever = {k: torch.zeros(n, dtype=torch.bool, device=dev) for k in ("held", "lifted", "threaded", "hung")}
         hung_step = torch.full((n,), -1, dtype=torch.long, device=dev)
         min_pre = torch.full((n,), float("inf"), device=dev)
@@ -831,6 +838,8 @@ def main() -> int:
             ever["lifted"] |= lifted & held & live
             if discovery:
                 attempted |= entry.entered_now & alive
+                tree_exceeded |= entry.tree_outside & alive
+                after_entry |= attempted & entry.tree_outside & alive
                 ever["threaded"] |= entry.threaded_now & alive
                 # Freeze each world's statistics before an automatic reset replaces its mug.
                 for key, value in (
@@ -911,7 +920,7 @@ def main() -> int:
                             paid_now[:, k_hung],
                             paid_now[:, k_push] if k_push >= 0 else torch.zeros_like(rise),
                             (dones.bool() & alive).float(),
-                            (tm.get_term("tree_toppled") & alive).float(),
+                            ((entry.tree_outside if discovery else tm.get_term("tree_toppled")) & alive).float(),
                             value_now,
                             *u.scene["robot"].data.joint_pos.torch[:, arm_term._joint_ids].unbind(dim=1),
                             *(arm_term.raw_actions * arm_term._scale + arm_term._offset).unbind(dim=1),
@@ -1058,6 +1067,8 @@ def main() -> int:
         tree_turn = tree_turn.abs()
         ok = ever["hung"]
         toppled = ended_by.get("tree_toppled", torch.zeros_like(ok))
+        if discovery:
+            recovered = tree_exceeded & alive & ~entry.tree_outside
         cls = torch.full((n,), 5, dtype=torch.long, device=dev)  # neither clamped nor threaded
         cls[last["held"] & ~last["threaded"]] = 4  # carried, not hung
         cls[~last["held"] & last["threaded"]] = 3  # released and threaded, not at rest on the tree
@@ -1160,7 +1171,9 @@ def main() -> int:
             if discovery:
                 per_env.update(
                     thread_attempt=attempted,
-                    thread_then_topple=attempted & toppled,
+                    thread_then_topple=after_entry,
+                    tree_limit_exceeded=tree_exceeded,
+                    tree_recovered=recovered,
                     stable_hang_at_end=alive & hung_term._stable,
                     drop_after_lift=last["drop_after_lift"],
                     retreat_10cm_after_lift=last["retreat_10cm_after_lift"],
@@ -1227,7 +1240,9 @@ def main() -> int:
             }
             if discovery:
                 row["thread_attempt"] = int((attempted & m).sum())
-                row["thread_then_topple"] = int((attempted & toppled & m).sum())
+                row["thread_then_topple"] = int((after_entry & m).sum())
+                row["tree_limit_exceeded"] = int((tree_exceeded & m).sum())
+                row["tree_recovered"] = int((recovered & m).sum())
                 row["stable_hang_at_end"] = int((alive & hung_term._stable & m).sum())
                 lifted = m & torch.isfinite(last["closest_tip_m"])
                 for key in ("drop_after_lift", "retreat_10cm_after_lift"):

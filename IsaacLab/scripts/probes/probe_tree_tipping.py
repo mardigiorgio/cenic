@@ -138,8 +138,8 @@ def main() -> int:
         # the arm at home, away from the tree, and the tree free to fall without ending the episode
         env_cfg.events.reset_arm_grasp_bank.params["bank_fraction"] = 0.0
         env_cfg.events.reset_held_start.params["fraction"] = 0.0
-        env_cfg.terminations.tree_toppled.params["max_tilt"] = 1.0e3
-        env_cfg.terminations.tree_toppled.params["max_shift"] = 1.0e3
+        if env_cfg.terminations.tree_toppled is not None:
+            env_cfg.terminations.tree_toppled.params.update(max_tilt=1.0e3, max_shift=1.0e3)
         mass_params = env_cfg.events.tree_mass.params
         mass_params["start_range"] = tuple(mass_params["end_range"])
         if args_cli.tree_mass_kg is not None:

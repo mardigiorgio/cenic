@@ -80,6 +80,13 @@ class DiscoveryTest(unittest.TestCase):
                 self.assertEqual(task.events.reset_held_start.params["trajectory"], [])
                 self.assertNotIn("target_pose_env", task.rewards.carry_insert.params)
                 self.assertIs(task.rewards.carry_insert.func, hang.retained_carry)
+                self.assertIsNone(task.terminations.tree_toppled)
+                faults = task.rewards.early_termination.params["term_keys"]
+                self.assertNotIn("tree_toppled", faults)
+                self.assertIn("physics_diverged", faults)
+                self.assertIn("robot_abnormal", faults)
+                self.assertIsNotNone(task.terminations.time_out)
+                self.assertEqual(task.rewards.progress.params["tree_limits"]["max_shift"], cfg.HANG_TREE_SHIFT_LIMIT)
                 names = list(vars(task.rewards))
                 for first, second in (
                     ("progress", "carry_insert"),
@@ -317,6 +324,74 @@ class DiscoveryTest(unittest.TestCase):
             self.advance()
         self.xyz[:, 1] = 0.09
         self.assertFalse(self.advance().any())
+
+    def setup_recovery(self):
+        # Keep the crossing geometry controlled while moving an independently measured tree.
+        self.env.termination_manager.active_terms.remove("tree_toppled")
+        del self.flags["tree_toppled"]
+        self.env.termination_manager.get_term = self.flags.__getitem__
+        tree = State(
+            root_pos_w=State(torch=torch.tensor([[0.3, -0.2, 0.02]]).repeat(3, 1)),
+            root_quat_w=State(torch=torch.tensor([[0.0, 0.0, 0.0, 1.0]]).repeat(3, 1)),
+        )
+        self.env.scene["tree"] = State(data=tree)
+        self.gate["tree_limits"] = {"max_tilt": 0.17, "max_shift": 0.05}
+        self.term = hang.thread_discovery(State(params=self.gate), self.env)
+        self.terms["progress"].func = self.term
+        return tree.root_pos_w.torch, tree.root_quat_w.torch
+
+    def test_recoverable_tree_bump_defers_credit_and_restarts_hold(self):
+        p, q = self.setup_recovery()
+        task = hang.hung_released(State(params={"require_entry": True}), self.env)
+        gate = {k: v for k, v in self.gate.items() if k != "tree_limits"}
+
+        def hung():
+            return task(self.env, "pads", "tree", 0.01, 0.25, 0.17, 3, **gate, require_entry=True)
+
+        def forces(env, name):
+            return torch.zeros(3, 2) if name == "pads" else torch.ones(3, 1)
+
+        self.carry_step()
+        before = self.carry._credit.clone()
+        p[0, 0] += 0.055
+        q[1] = torch.tensor([0.1, 0.0, 0.0, 0.99**0.5])
+        self.xyz[:, 1] = 0.095
+        with patch.object(hang, "_pad_force_mags", forces):
+            torch.testing.assert_close(self.advance(), torch.tensor([0.0, 0.0, 35.0]))
+            self.carry_step()
+            torch.testing.assert_close(self.carry._credit[:2], before[:2])
+            self.assertTrue(self.term.engaged.all())
+            self.assertFalse(self.env.reset_terminated.any())
+            self.held.zero_()
+            for _ in range(3):
+                self.assertFalse(self.advance().any())
+                result = hung()
+            self.assertEqual(result.tolist(), [0.0, 0.0, 1.0])
+            p[0, 0] -= 0.055
+            q[1] = q[2]
+            torch.testing.assert_close(self.advance(), torch.tensor([35.0, 35.0, 0.0]))
+            for _ in range(2):
+                self.assertEqual(hung().tolist(), [0.0, 0.0, 1.0])
+                self.assertFalse(self.advance().any())
+            self.assertTrue(hung().all())
+            p[2, 0] += 0.06
+            self.advance()
+            self.assertEqual(hung().tolist(), [1.0, 1.0, 0.0])
+        task.reset()
+        log = self.env.extras["log"]
+        self.assertEqual(log["Metrics/tree_limit_exceeded"], 1.0)
+        self.assertEqual(log["Metrics/tree_recovered"], 1.0)
+        self.assertEqual(log["Metrics/thread_then_topple"], 1.0)
+        self.assertEqual(log["Metrics/practice_tree_recovered"], 0.0)
+
+    def test_new_placement_is_relative_to_each_world_reset(self):
+        p, _ = self.setup_recovery()
+        p[:, 0] += 0.08
+        self.advance()
+        self.assertTrue(self.term.tree_outside.all())
+        self.term.reset(torch.tensor([1]))
+        self.advance()
+        self.assertEqual(self.term.tree_outside.tolist(), [True, False, True])
 
     def test_topple_on_entry_and_faults(self):
         self.advance()

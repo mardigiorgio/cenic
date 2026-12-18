@@ -5,8 +5,9 @@
 
 """The tree's from-placement limit (trossen_mug_tree.mdp.tree_moved) against trees moved by a known amount.
 
-The rig-standard hang (IsaacContrib-MugHang-Trossen-Std-v0) with its tree termination swapped for ``tree_moved``,
-every world at the pre-grasp, the arm held still by a zero action. Checked without computing the term by hand:
+The slow teacher should detect both a slide and a lean without ending the episode, then clear
+the flag when the tree returns to its placement. A zero action keeps the arm still.
+Profiles with a hard tree termination retain the following reset checks:
 
 * untouched trees end no episode, wherever the placement randomization put them (the placements span more than a
   centimetre, so a limit measured from one common spot would not be the same for all of them);
@@ -77,9 +78,13 @@ def main() -> int:
         env_cfg.curriculum = None
         env_cfg.sim.visualizer_cfgs = []
         env_cfg.events.reset_held_start.params["fraction"] = 0.0
-        env_cfg.terminations.tree_toppled.func = tree_mdp.tree_moved
-        max_shift = float(env_cfg.terminations.tree_toppled.params["max_shift"])
-        max_tilt = float(env_cfg.terminations.tree_toppled.params["max_tilt"])
+        recovery = env_cfg.terminations.tree_toppled is None
+        if recovery:
+            limits = env_cfg.rewards.progress.params["tree_limits"]
+        else:
+            env_cfg.terminations.tree_toppled.func = tree_mdp.tree_moved
+            limits = env_cfg.terminations.tree_toppled.params
+        max_shift, max_tilt = float(limits["max_shift"]), float(limits["max_tilt"])
         env = gym.make(args_cli.task, cfg=env_cfg)
         u = env.unwrapped
         dev = u.device
@@ -95,7 +100,7 @@ def main() -> int:
             for _ in range(steps):
                 with torch.inference_mode():
                     env.step(zero)
-                ended |= tm.get_term("tree_toppled").bool()
+                ended |= tm.terminated if recovery else tm.get_term("tree_toppled").bool()
             return ended
 
         def set_down(ids: torch.Tensor, dist: float) -> None:
@@ -116,6 +121,37 @@ def main() -> int:
             pose[:, 2] += args_cli.base_radius * math.sin(angle)
             tree.write_root_pose_to_sim_index(root_pose=pose, env_ids=ids)
             tree.write_root_velocity_to_sim_index(root_velocity=torch.zeros(ids.shape[0], 6, device=dev), env_ids=ids)
+
+        if recovery:
+            progress = u.reward_manager.get_term_cfg("progress").func
+            original = torch.cat([tree.data.root_pos_w.torch, tree.data.root_quat_w.torch], dim=1).clone()
+            ids = torch.arange(n, device=dev)
+            third = n // 3
+            ended = run(5)
+            set_down(ids[:third], max_shift + args_cli.margin)
+            lean(ids[third : 2 * third], max_tilt + args_cli.tilt_margin[1])
+            ended |= run(1)
+            observed = progress.tree_outside.clone()
+            tree.write_root_pose_to_sim_index(root_pose=original, env_ids=ids)
+            tree.write_root_velocity_to_sim_index(root_velocity=torch.zeros(n, 6, device=dev), env_ids=ids)
+            ended |= run(5)
+            res = {
+                "worlds": n,
+                "shift_detected": int(observed[:third].sum()),
+                "tilt_detected": int(observed[third : 2 * third].sum()),
+                "episodes_ended": int(ended.sum()),
+                "still_outside": int(progress.tree_outside.sum()),
+                "pass": bool(
+                    third and (observed == (ids < 2 * third)).all() and not ended.any()
+                    and not progress.tree_outside.any() and (u.episode_length_buf == 11).all()
+                ),
+            }
+            print("[tree-recovery] RESULT " + json.dumps(res), flush=True)
+            if args_cli.out:
+                with open(args_cli.out, "w") as f:
+                    json.dump(res, f, indent=1)
+            env.close()
+            return 0 if res["pass"] else 1
 
         untouched = run(15)
         third = n // 3

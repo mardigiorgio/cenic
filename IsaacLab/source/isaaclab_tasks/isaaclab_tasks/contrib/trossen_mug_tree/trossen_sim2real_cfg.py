@@ -571,7 +571,7 @@ if HANG_TREE_LOAD_POWER < 1.0 or HANG_TREE_LOAD_CAP_N <= HANG_TREE_LOAD_ALLOWANC
         "S2R_HANG_TREE_LOAD_POWER must be at least 1 and S2R_HANG_TREE_LOAD_CAP_N above the allowance, got"
         f" {HANG_TREE_LOAD_POWER} and {HANG_TREE_LOAD_CAP_N} (allowance {HANG_TREE_LOAD_ALLOWANCE_N})"
     )
-# How far the arm may move the tree before the episode ends as a failure: its lean [rad] and its slide [m]. With
+# Maximum lean [rad] and slide [m] for a successful hang. The from-home teacher can recover within the episode. With
 # S2R_HANG_TREE_LIMIT_FROM_PLACEMENT=1 the slide is measured from where the episode placed the tree (mdp.tree_moved),
 # the same room on every side whatever the placement; otherwise from the tree's nominal spot.
 HANG_TREE_TILT_LIMIT = float(os.environ.get("S2R_HANG_TREE_TILT_LIMIT_RAD", "0.17"))
@@ -790,9 +790,18 @@ class TrossenMugHangStdEnvCfg(TrossenMugHangEnvCfg):
         if getattr(self.actions.arm_action, "cmd_brake", False):
             self.rewards.early_termination.params["term_keys"].append("command_fault")
         self.terminations.task_complete = None
-        self.terminations.tree_toppled.params = {"max_tilt": HANG_TREE_TILT_LIMIT, "max_shift": HANG_TREE_SHIFT_LIMIT}
-        if HANG_TREE_LIMIT_FROM_PLACEMENT:
-            self.terminations.tree_toppled.func = mdp.tree_moved
+        limits = {"max_tilt": HANG_TREE_TILT_LIMIT, "max_shift": HANG_TREE_SHIFT_LIMIT}
+        if self._policy_from_home():
+            # A bump can settle. Keep observing the live tree through the rest of the episode.
+            self.terminations.tree_toppled = None
+            self.rewards.early_termination.params["term_keys"].remove("tree_toppled")
+            self.rewards.progress.params.update(
+                tree_limits=limits, shift_from_placement=HANG_TREE_LIMIT_FROM_PLACEMENT
+            )
+        else:
+            self.terminations.tree_toppled.params = limits
+            if HANG_TREE_LIMIT_FROM_PLACEMENT:
+                self.terminations.tree_toppled.func = mdp.tree_moved
         self.curriculum.ramp_tree_topple = None
         self.events.tree_mass.params["start_range"] = HANG_TREE_MASS_SCALE_START
         self.events.tree_mass.params["progress_attr"] = "_tree_difficulty"
