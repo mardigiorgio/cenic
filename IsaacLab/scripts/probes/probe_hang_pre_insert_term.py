@@ -98,11 +98,12 @@ def main() -> int:
         for _ in range(10):
             env.step(act)
         params = u.reward_manager.get_term_cfg("carry_insert").params
-        if params.get("measure") == "carry_insert":
+        if "alignment_reward" in params:
             # This diagnostic compares the historical keypoint score across recorded poses.
-            # The teacher now uses held_approach, tested directly in test_hang_discovery.py.
+            # The teacher now uses retained_carry, tested directly in test_hang_discovery.py.
             legacy = HangStdRewardsCfg().carry_insert.params
-            legacy.update(branch_radius=params["parameters"]["branch_radius"], tip=params["parameters"]["s_range"][1])
+            gate = u.reward_manager.get_term_cfg("progress").params
+            legacy.update(branch_radius=params["branch_radius"], tip=gate["s_range"][1])
             params = legacy
         staged = hang.hang_carry_insert(u, **params)
         sm = {lv: float(staged[level == lv].mean()) for lv in sorted(set(level.tolist()))}

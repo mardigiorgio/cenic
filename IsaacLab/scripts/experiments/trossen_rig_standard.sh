@@ -100,6 +100,8 @@ case "$TASK" in
     DEFAULT_ITERS=3000
     if [[ "$S2R_RIG_PROFILE" = slow && "${S2R_HANG_DISCOVERY:-0}" = 1 ]]; then
       export S2R_HANG_HELD_FRACTION=0
+      # Record the mean policy in world zero. The other worlds sample PPO actions.
+      export S2R_MEAN_ACTION_ENVS="${S2R_MEAN_ACTION_ENVS:-1}"
     fi ;;
   tree-outcome)
     TASK_ID=IsaacContrib-MugHang-Trossen-Outcome-v0; DEFAULT_ITERS=3000

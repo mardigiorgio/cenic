@@ -600,6 +600,19 @@ class HangStdRewardsCfg:
     # letting go worth it
     grasp = RewTerm(func=std.object_held, params=dict(_HELD), weight=1.0)
     lifted = RewTerm(func=std.object_lifted_held, params={"minimal_height": 0.04, **_HELD}, weight=5.0)
+    # In the slow teacher the carry reads the current entry and tip from progress.
+    progress = RewTerm(
+        func=hang.hang_progress_potential,
+        params={
+            "std_m": 0.15,
+            "w_pre": HANG_W_PRE,
+            "w_thread": HANG_W_THREAD,
+            "gamma": STANDARD_HANG_DISCOUNT,
+            **_HELD,
+            **_STD_GATE,
+        },
+        weight=1.0,
+    )
     # the carry to the pre-insertion pose, then the threading along the branch: one term that only rises
     carry_insert = RewTerm(
         func=hang.hang_carry_insert,
@@ -617,18 +630,6 @@ class HangStdRewardsCfg:
             **_GATE_PARAMS,
         },
         weight=HANG_CARRY_INSERT_WEIGHT,
-    )
-    progress = RewTerm(
-        func=hang.hang_progress_potential,
-        params={
-            "std_m": 0.15,
-            "w_pre": HANG_W_PRE,
-            "w_thread": HANG_W_THREAD,
-            "gamma": STANDARD_HANG_DISCOUNT,
-            **_HELD,
-            **_STD_GATE,
-        },
-        weight=1.0,
     )
     released = RewTerm(func=hang.hang_released_on_branch, params={**_HELD, **_STD_GATE}, weight=HANG_RELEASED_INCOME)
     hung = RewTerm(
@@ -755,8 +756,9 @@ class TrossenMugHangStdEnvCfg(TrossenMugHangEnvCfg):
             # No recorded pre-insertion pose or trajectory enters the teacher reward.
             self.rewards.reach.params = {"rim_height": MUG_RIM_HEIGHT, "rim_radius": MUG_RIM_RADIUS}
             self.rewards.lifted.params = {"target_rise": 0.04, **_HELD}
-            self.rewards.carry_insert.params = {"branch_radius": _GOAL_BRANCH_COL[2], **_STD_GATE}
-            weights = {"reach": 12, "reach_coarse": 12, "grasp": 10, "lifted": 12, "carry_insert": 45}
+            # Keep a small discovery bonus for the first lift. Most lift and all
+            # approach credit now depend on keeping control of the mug.
+            weights = {"reach": 12, "reach_coarse": 12, "grasp": 10, "lifted": 4}
             for name, weight in weights.items():
                 measure = getattr(self.rewards, name)
                 measure.func = hang.best_progress
@@ -765,6 +767,16 @@ class TrossenMugHangStdEnvCfg(TrossenMugHangEnvCfg):
             self.rewards.progress = RewTerm(
                 func=hang.thread_discovery,
                 params={"entry_reward": 30.0, "depth_reward": 20.0, "depth_m": 0.02, **_STD_GATE},
+                weight=1.0,
+            )
+            self.rewards.carry_insert = RewTerm(
+                func=hang.retained_carry,
+                params={
+                    "branch_radius": _GOAL_BRANCH_COL[2],
+                    "lift_reward": 8.0,
+                    "alignment_reward": 72.0,
+                    "detour_cost": 6.0,
+                },
                 weight=1.0,
             )
             self.rewards.released.weight = 0.0

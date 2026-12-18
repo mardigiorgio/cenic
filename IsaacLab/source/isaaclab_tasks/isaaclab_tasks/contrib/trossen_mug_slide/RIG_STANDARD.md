@@ -297,19 +297,24 @@ their own handover and reset conventions.
 | Progress | Maximum points per episode | What earns credit |
 |---|---:|---|
 | Approach | 12 + 12 | Move toward the rim, then straddle the wall with the pad faces in the mug frame |
-| Pickup | 10 + 12 | Apply an opposing clamp and lift through the first 4 cm |
-| Carry | 45 | Bring the lifted handle to the live tip and align the opening with the projected branch cylinder |
+| Pickup | 10 + 4 | Apply an opposing clamp and lift through the first 4 cm |
+| Carry | 8 + 72 | Retain clearance, bring the handle to the exposed tip and align the opening with the projected branch cylinder |
 | Insertion | 30 + 20 | Pass the free end through the opening and increase insertion depth up to 2 cm |
 | Settling | 20 + 20 | Extend the longest continuous released hang and the longest simultaneous hang at home, each up to 30 steps |
 
-The first sample establishes the baseline for approach, pickup and carry.
-Only improvements over previous bests pay. Lift height measures the clearance
-of the cup cylinder above its spawn plane, accounting for tilt. Entry requires
-a clamped lift within the last three steps and crossing both the live tip and
-its previous location. A failure subtracts any insertion points awarded earlier
-in the episode. PPO discounts that later deduction. A withdrawal breaks the
-hang until the policy threads the mug again. The tree motion cost still saturates
-at 20 points and the tilt and shift limits still apply.
+Approach and pickup pay only for new bests. Carry pays the signed change in
+credit, scaled continuously by clamped clearance up to 4 cm. Clearance uses the
+lowest point of the tilted cup cylinder. Moving away gives back approach points.
+The handle also costs 6 points per metre of travel beyond the decrease in
+distance to the live tip. A closed loop costs its full length. The score is
+frozen for up to three steps of missing contact after a lift. Losing support
+costs the remaining carry credit, including at timeout.
+
+Entry requires a clamped lift within the last three steps and crossing both
+the live tip and its previous location. A valid entry transfers support to the
+branch, so opening the hand preserves the full carry credit. Withdrawal loses
+entry and depth credit and requires a fresh insertion. The tree motion cost
+still saturates at 20 points and the tilt and shift limits still apply.
 
 The ongoing hang and home rewards start after 30 continuous steps of a
 supported, released, calm hang on an upright tree. They stop if the hang
@@ -318,6 +323,13 @@ to complete the task. The training log reports `Metrics/thread_attempt`,
 `Metrics/thread_then_topple`, `Metrics/hang_success` and
 `Metrics/hung_and_home`. The first two include attempts that topple the
 tree on entry even though they earn no insertion reward.
+
+W&B videos show the mean action in world zero by default. The other worlds
+sample the policy. Check `Metrics/lift_rate` alongside `Metrics/drop_after_lift`,
+`Metrics/retreat_10cm_after_lift` and `Metrics/handle_travel_m`. The last three
+measure loss of support, retreat from the closest approach and mean handle
+path length among episodes with a full lift. Use the fixed checkpoint evaluation
+below to measure the mean policy across all worlds.
 
 Run the following from `IsaacLab` in the repository environment. The smoke
 check runs two PPO updates. The next command starts training from scratch.

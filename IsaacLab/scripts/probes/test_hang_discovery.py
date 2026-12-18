@@ -41,10 +41,12 @@ class DiscoveryTest(unittest.TestCase):
             step_dt=1 / 30,
             termination_manager=State(active_terms=list(self.flags), get_term=self.flags.get),
             reset_terminated=torch.zeros(n, dtype=torch.bool),
+            reset_time_outs=torch.zeros(n, dtype=torch.bool),
             _held_started=torch.tensor([False, False, True]),
         )
         self.gate = dict(branch_base_env=(0.0, 0.0, 0.0), branch_axis_env=(0.0, 1.0, 0.0), s_range=(-0.005, 0.1))
         self.term = hang.thread_discovery(State(), self.env)
+        self.carry = hang.retained_carry(State(), self.env)
         self.terms = {"progress": State(func=self.term), "lifted": State(func=State(current=self.held))}
         self.env.reward_manager = State(get_term_cfg=self.terms.get)
 
@@ -55,6 +57,12 @@ class DiscoveryTest(unittest.TestCase):
             entry_reward=30.0,
             depth_reward=20.0,
             depth_m=0.02,
+        )
+
+    def carry_step(self):
+        self.advance()
+        return self.env.step_dt * self.carry(
+            self.env, branch_radius=0.00455, lift_reward=8.0, alignment_reward=72.0, detour_cost=6.0
         )
 
     def test_teacher_and_play_start_at_home(self):
@@ -70,10 +78,11 @@ class DiscoveryTest(unittest.TestCase):
                 self.assertIsNone(task.curriculum.grow_approach)
                 self.assertEqual(task.events.reset_held_start.params["fraction"], 0.0)
                 self.assertEqual(task.events.reset_held_start.params["trajectory"], [])
-                self.assertNotIn("target_pose_env", task.rewards.carry_insert.params["parameters"])
+                self.assertNotIn("target_pose_env", task.rewards.carry_insert.params)
+                self.assertIs(task.rewards.carry_insert.func, hang.retained_carry)
                 names = list(vars(task.rewards))
                 for first, second in (
-                    ("lifted", "carry_insert"),
+                    ("progress", "carry_insert"),
                     ("lifted", "progress"),
                     ("progress", "hung"),
                     ("hung", "settling"),
@@ -124,11 +133,13 @@ class DiscoveryTest(unittest.TestCase):
         with patch.object(hang.std, "object_held", return_value=self.held):
             lift(self.env, "lifted", {"target_rise": 0.04, **cfg._HELD})
             torch.testing.assert_close(lift.current, torch.tensor([0.0, 0.0, 1.0]))
-            score = hang.held_approach(self.env, **self.gate, branch_radius=0.00455)
-            self.assertEqual((score > 0).tolist(), [False, False, True])
+            self.carry_step()
+            self.assertEqual((self.carry._credit > 0).tolist(), [False, False, True])
             self.held.zero_()
             lift(self.env, "lifted", {"target_rise": 0.04, **cfg._HELD})
-            self.assertFalse(hang.held_approach(self.env, **self.gate, branch_radius=0.00455).any())
+            for _ in range(4):
+                self.carry_step()
+            self.assertFalse(self.carry._credit.any())
 
     def test_approach_orders_clearance_and_rejects_grazing(self):
         tip = torch.tensor(hang._LOOP_CENTER_B).repeat(5, 1)
@@ -165,17 +176,96 @@ class DiscoveryTest(unittest.TestCase):
         def place(y):
             p = torch.tensor([[-0.048, y, -0.059]]).repeat(3, 1)
             self.xyz[:] = origins + shifts + hang.quat_apply(rotation, p)
-            return hang.held_approach(self.env, **self.gate, branch_radius=0.00455)
+            self.carry_step()
+            return self.carry._credit.clone()
 
         far = place(0.18)
         close = place(0.11)
         self.assertTrue((close > far).all())
-        torch.testing.assert_close(close, close[1].expand_as(close), atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(close, close[1].expand_as(close), atol=1e-4, rtol=1e-5)
         self.assertFalse(self.advance().any())
-        place(0.095)
+        self.xyz[:] += hang.quat_apply(rotation, torch.tensor([[0.0, -0.015, 0.0]]).repeat(3, 1))
         torch.testing.assert_close(self.advance(), torch.full((3,), 35.0), atol=0.001, rtol=0.0)
         self.held.zero_()
-        self.assertFalse(place(0.11).any())
+        for _ in range(4):
+            no_support = place(0.11)
+        self.assertFalse(no_support.any())
+
+    def test_face_on_matters_at_carry_distance_and_exposed_side_is_better(self):
+        tip = torch.tensor(hang._LOOP_CENTER_B).repeat(3, 1)
+        tip[:, 1] = torch.tensor([-0.16, -0.16, 0.16])
+        axis = torch.tensor([[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+        score = hang.tip_alignment(tip, axis, 0.00455)
+        self.assertGreater(score[0] - score[1], 0.1)
+        self.assertGreater(score[0], score[2])
+
+    def test_same_endpoint_detour_loses_and_closed_loop_costs_path_length(self):
+        self.xyz[:, 1] = 0.26
+        self.assertFalse(self.carry_step().any())
+        # World zero goes straight. World one approaches on a detour. World two
+        # makes a 40 cm square and finishes exactly where it started.
+        total = torch.zeros(3)
+        for step, (dx, dy) in enumerate(((0.1, 0), (0, -0.1), (-0.1, 0), (0, 0.1))):
+            self.xyz[:2, 1] -= 0.03
+            self.xyz[1, 0] += 0.05 if step < 2 else -0.05
+            self.xyz[2, 0] += dx
+            self.xyz[2, 1] += dy
+            total += self.carry_step()
+        self.assertTrue(total[0] > total[1] > 0)
+        self.assertAlmostEqual(total[2].item(), -6.0 * 0.4, places=4)
+        self.assertFalse(self.carry_step().any())
+        self.carry.reset(torch.tensor([2]))
+        self.xyz[2, 0] += 1.0
+        self.assertFalse(self.carry_step().any())
+
+    def test_lost_grip_cancels_carry_except_on_branch(self):
+        self.held.zero_()
+        self.carry_step()
+        self.held.fill_(1.0)
+        initial = self.carry_step()
+        self.assertTrue((initial > 0).all())
+        self.held.zero_()
+        self.xyz[1, 1] = 0.095  # release on a valid insertion
+        self.env.reset_time_outs[2] = True  # unsupported release at the horizon
+        change = self.carry_step()
+        self.assertEqual(change[0], 0)
+        self.assertGreaterEqual(change[1], 0)
+        self.assertAlmostEqual(float(change[2] + initial[2]), 0.0, places=4)
+        for _ in range(2):
+            self.assertFalse(self.carry_step().any())
+        lost = self.carry_step()
+        self.assertAlmostEqual(float(initial[0] + lost[0]), 0.0, places=4)
+        self.assertEqual(lost[1], 0)
+        self.assertEqual(self.carry._dropped.tolist(), [True, False, True])
+        self.carry.reset()
+        self.assertAlmostEqual(self.env.extras["log"]["Metrics/drop_after_lift"], 2 / 3)
+
+    def test_grip_flicker_and_failure(self):
+        self.carry_step()
+        self.held[:] = 0.0
+        for _ in range(3):
+            self.assertFalse(self.carry_step().any())
+        self.held[:] = 1.0
+        self.assertFalse(self.carry_step().any())
+        self.env.reset_terminated[0] = True
+        cost = self.carry_step()
+        self.assertLess(cost[0], 0)
+        self.assertFalse(cost[1:].any())
+        self.assertFalse(self.carry._dropped.any())
+
+    def test_released_mug_falling_off_loses_support_immediately(self):
+        self.held.zero_()
+        self.carry_step()
+        self.held.fill_(1)
+        total = self.carry_step()
+        self.held.zero_()
+        self.xyz[:, 1] = 0.095
+        total += self.carry_step()
+        self.assertTrue(self.term.engaged.all())
+        self.xyz[:, 1] = 0.11
+        total += self.carry_step()
+        torch.testing.assert_close(total, torch.zeros(3), atol=2e-5, rtol=0)
+        self.assertTrue(self.carry._dropped.all())
 
     def test_practice_starts_are_outside_the_tip(self):
         states = cfg._approach_starts()
@@ -203,10 +293,10 @@ class DiscoveryTest(unittest.TestCase):
         torch.testing.assert_close(self.advance(), torch.full((3,), 35.0))
         self.assertFalse(self.advance().any())
         self.xyz[:, 1] = 0.11
-        self.assertFalse(self.advance().any())
+        torch.testing.assert_close(self.advance(), torch.full((3,), -35.0))
         self.term.reset(torch.tensor([1]))
         self.xyz[:, 1] = 0.07
-        torch.testing.assert_close(self.advance(), torch.tensor([15.0, 0.0, 15.0]))
+        torch.testing.assert_close(self.advance(), torch.tensor([50.0, 0.0, 50.0]))
         self.assertFalse(self.advance().any())
 
     def test_recent_grip_required(self):

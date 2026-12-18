@@ -348,27 +348,22 @@ def tip_alignment(tip, direction, branch_radius: float) -> torch.Tensor:
     offset = tip[:, ::2] - tip[:, 1:2] * slope - opening.mean(dim=1)
     error = (offset / room.clamp_min(1e-6)).square().sum(dim=1)
     fit = torch.exp(-0.5 * error) * (room > 0).all(dim=1)
-    # On the shaft side of the plane, a near miss must not outrank a clear approach.
-    outside = tip[:, 1] * direction[:, 1] <= 0
-    coarse = 1.0 - torch.tanh(distance / 0.35)
-    fine = torch.exp(-distance / 0.06) * normal
-    return 0.5 * coarse + 0.3 * fine + 0.2 * fine * fit * outside
-
-
-def held_approach(env, branch_base_env, branch_axis_env, s_range, branch_radius) -> torch.Tensor:
-    """Only the lifted mug can earn carry progress. Entry and depth have their own measure."""
-    obj = env.scene["object"].data
-    p, q = obj.root_pos_w.torch - env.scene.env_origins, obj.root_quat_w.torch
-    base, axis = branch_frame(env, branch_base_env, branch_axis_env, p)
-    tip = quat_apply_inverse(q, base + s_range[1] * axis - p)
-    score = tip_alignment(tip, quat_apply_inverse(q, axis), branch_radius)
-    return (env.reward_manager.get_term_cfg("lifted").func.current >= 1.0) * score
+    # Turn the opening face-on throughout the carry. Aiming at the closest point on
+    # the shaft can strand the loop on the wrong side of the tip. Give progressively
+    # less credit for passing behind the free end without threading the handle.
+    axial = -(delta * direction).sum(dim=1)
+    lateral = torch.linalg.vector_norm(delta + axial[:, None] * direction, dim=1)
+    exposed = torch.exp(axial.clamp_max(0.0) / 0.025)
+    coarse = torch.exp(-distance / 0.24) * (0.35 + 0.25 * normal)
+    aligned = torch.exp(-torch.hypot(axial, 2.0 * lateral) / 0.10) * normal
+    fine = torch.exp(-distance / 0.05) * normal * fit
+    return coarse + exposed * (0.25 * aligned + 0.15 * fine)
 
 
 class best_progress(ManagerTermBase):
     """Pay only increases above the episode's previous best, in units per episode.
 
-    Initialize with the first observation so a saved pose earns no immediate pickup or carry reward.
+    Initialize with the first observation so a saved pose earns no immediate pickup reward.
     Holding still, dipping below the best and re-grasping cannot earn the same progress again.
     """
 
@@ -377,7 +372,6 @@ class best_progress(ManagerTermBase):
         "reach_coarse": hang_reach,
         "grasp": std.object_held,
         "lifted": clamped_lift,
-        "carry_insert": held_approach,
     }
 
     def __init__(self, cfg, env):
@@ -428,7 +422,7 @@ class discovery_tree_motion(std.free_body_path):
 
 
 class thread_discovery(ManagerTermBase):
-    """Pay once for a fresh entry and new depth. A failure forfeits the insertion credit.
+    """Retain entry and depth credit only while the handle stays on the branch.
 
     Remember the tip from just outside the handle. Both that point and the live tip must pass the
     plane so moving the tree onto a stationary mug cannot earn entry or additional depth.
@@ -438,6 +432,8 @@ class thread_discovery(ManagerTermBase):
     def __init__(self, cfg, env):
         super().__init__(cfg, env)
         self._tip = torch.zeros(env.num_envs, 3, device=env.device)
+        self.live_tip = torch.zeros_like(self._tip)
+        self.direction = torch.zeros_like(self._tip)
         self._recent = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)
         self._armed = torch.zeros_like(self._recent, dtype=torch.bool)
         self._depth = torch.zeros(env.num_envs, device=env.device)
@@ -466,6 +462,8 @@ class thread_discovery(ManagerTermBase):
         depth_m: float,
     ):
         threaded, station, direction, tip = handle_crossing(env, branch_base_env, branch_axis_env, s_range)
+        self.live_tip.copy_(tip)
+        self.direction.copy_(direction)
         self.threaded_now[:] = threaded
         held = env.reward_manager.get_term_cfg("lifted").func.current >= 1.0
         self._recent[:] = torch.where(held, 4, (self._recent - 1).clamp_min(0))
@@ -488,15 +486,14 @@ class thread_discovery(ManagerTermBase):
                 attempt &= ~tm.get_term(name)
         self.entered_now[:] = attempt
         valid &= ~failed
+        previous = entry_reward * self.engaged + depth_reward * self._depth
         self.engaged[:] = (self.engaged | valid) & threaded & ~failed
-        # The manager multiplies by dt. Subtract prior entry and depth credit if the tree
-        # falls one or more steps later. A normal horizon is a truncation, not a failure.
-        previous = entry_reward * self.inserted + depth_reward * self._depth
+        # The attempt metric stays latched even if withdrawal costs all insertion credit.
         self.inserted |= valid
         fraction = torch.where(valid, (depth / depth_m).clamp(0.0, 1.0), 0.0)
-        self._depth[:] = torch.maximum(self._depth, fraction)
-        current = entry_reward * self.inserted + depth_reward * self._depth
-        return (torch.where(failed, 0.0, current) - previous) / env.step_dt
+        self._depth[:] = torch.where(self.engaged, torch.maximum(self._depth, fraction), 0.0)
+        current = entry_reward * self.engaged + depth_reward * self._depth
+        return (current - previous) / env.step_dt
 
 
 def _loop_centre(env: ManagerBasedRLEnv) -> torch.Tensor:
@@ -505,6 +502,84 @@ def _loop_centre(env: ManagerBasedRLEnv) -> torch.Tensor:
     p = obj.data.root_pos_w.torch - env.scene.env_origins
     offset = _geometry_like(_LOOP_CENTER_B, p).expand_as(p)
     return p + quat_apply(obj.data.root_quat_w.torch, offset)
+
+
+class retained_carry(ManagerTermBase):
+    """Score the change in supported progress and charge for excess handle travel.
+
+    The approach follows the live tip. A direct move toward it is free. A closed
+    loop gives up its approach gains and costs the length of the loop. A valid
+    threading takes over support from the fingers so opening the hand is free.
+    """
+
+    def __init__(self, cfg, env):
+        super().__init__(cfg, env)
+        self._credit = torch.zeros(env.num_envs, device=env.device)
+        self._first = torch.ones_like(self._credit, dtype=torch.bool)
+        self._carrying = torch.zeros_like(self._first)
+        self._loop = torch.zeros(env.num_envs, 3, device=env.device)
+        self._closest = torch.full_like(self._credit, torch.inf)
+        self._path = torch.zeros_like(self._credit)
+        self._retreated = torch.zeros_like(self._first)
+        self._dropped = torch.zeros_like(self._first)
+        self._finished = torch.zeros(env.num_envs, 5, device=env.device)
+
+    def reset(self, env_ids=None):
+        ids = slice(None) if env_ids is None else env_ids
+        # Last finished episode per world. The last three metrics are conditional on lifting.
+        lifted = torch.isfinite(self._closest[ids])
+        self._finished[ids] = torch.stack(
+            (~self._first[ids], lifted, self._dropped[ids], self._retreated[ids], self._path[ids]), dim=1
+        )
+        seen, lifts, drops, retreats, travel = self._finished.sum(dim=0).tolist()
+        log = self._env.extras.setdefault("log", {})
+        log["Metrics/lift_rate"] = lifts / max(seen, 1)
+        log["Metrics/drop_after_lift"] = drops / max(lifts, 1)
+        log["Metrics/retreat_10cm_after_lift"] = retreats / max(lifts, 1)
+        log["Metrics/handle_travel_m"] = travel / max(lifts, 1)
+        self._first[ids] = True
+        self._carrying[ids] = False
+        self._credit[ids] = 0.0
+        self._closest[ids] = torch.inf
+        self._path[ids] = 0.0
+        self._retreated[ids] = False
+        self._dropped[ids] = False
+
+    def __call__(self, env, branch_radius: float, lift_reward: float, alignment_reward: float, detour_cost: float):
+        entry = env.reward_manager.get_term_cfg("progress").func
+        lift = env.reward_manager.get_term_cfg("lifted").func.current
+        mug = env.scene["object"].data
+        tip = quat_apply_inverse(mug.root_quat_w.torch, entry.live_tip - mug.root_pos_w.torch)
+        alignment = _finite(tip_alignment(tip, entry.direction, branch_radius))
+        credit = lift * (lift_reward + alignment_reward * alignment)
+        # Bridge brief force-sensor gaps without scoring any movement in free flight.
+        grace = self._carrying & (lift == 0) & (entry._recent > 0) & ~env.reset_time_outs
+        credit = torch.where(grace, self._credit, credit)
+        credit = torch.where(entry.engaged, lift_reward + alignment_reward, credit)
+        credit = torch.where(env.reset_terminated, 0.0, credit)
+        gain = torch.where(self._first, 0.0, credit - self._credit)
+
+        loop = _loop_centre(env)
+        end = entry.live_tip - env.scene.env_origins
+        distance = torch.linalg.vector_norm(loop - end, dim=1)
+        # Measure both distances against the same live endpoint. Tree motion is
+        # already charged separately. Never count an episode reset as travel.
+        carrying = (lift > 0) & ~entry.engaged & ~env.reset_terminated
+        moving = self._carrying & carrying
+        travel = torch.linalg.vector_norm(loop - self._loop, dim=1)
+        closer = torch.linalg.vector_norm(self._loop - end, dim=1) - distance
+        detour = torch.where(moving, (travel - closer).clamp_min(0.0), 0.0)
+        self._loop[:] = torch.where(grace[:, None], self._loop, loop)
+        self._carrying[:] = carrying | (grace & ~entry.engaged)
+        self._credit.copy_(credit)
+        self._first.fill_(False)
+
+        self._closest[:] = torch.where(carrying & (lift >= 1), torch.minimum(self._closest, distance), self._closest)
+        lifted = torch.isfinite(self._closest)
+        self._dropped |= lifted & ~entry.engaged & ~grace & (lift == 0)
+        self._retreated |= carrying & (distance > self._closest + 0.10)
+        self._path += torch.where(moving & lifted, travel, 0.0)
+        return _finite(gain - detour_cost * detour) / env.step_dt
 
 
 def approach_overspeed(
