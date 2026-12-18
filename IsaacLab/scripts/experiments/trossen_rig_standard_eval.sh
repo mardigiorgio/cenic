@@ -1,8 +1,7 @@
 #!/bin/bash
 # The numbers a rig-standard checkpoint is judged by: the policy's mean action (no exploration noise), no viewer,
 # 256 worlds. The slow board PPO policy starts at pre-grasp or home with no handover by default. The
-# tree, on the real tree's mass bracket: from its handover pose (the fingertips above the mug's rim, not following the
-# mug's placement) and from home with the move that ends there.
+# slow tree PPO policy controls the arm from home on the final tree mass bracket.
 #
 #   TASK=tree CKPT=logs/rsl_rl/trossen_mug_lift/<run>/model_2150.pt scripts/experiments/trossen_rig_standard_eval.sh
 #   TASK=board CKPT=logs/rsl_rl/trossen_mug_lift/<run>/model_1000.pt scripts/experiments/trossen_rig_standard_eval.sh
@@ -37,12 +36,17 @@ SOLVER=${SOLVER:-icf}; NUM_ENVS=${NUM_ENVS:-256}
 # STUDENT=1: the checkpoint is a rig student (trossen_rig_student.sh), evaluated in its distillation task; with
 # POLICY=teacher the checkpoint is a teacher's, acting from the teacher tower in the student's world
 EXTRA=()
+TREE_POLICY_HOME=0
 case "$TASK-${STUDENT:-0}" in
   slide-0) EXTRA=(--task IsaacContrib-Slide-Mug-Trossen-Std-v0) ;;
   slide-1) EXTRA=(--task IsaacContrib-Slide-Mug-Trossen-Std-Distill-Play-v0) ;;
   lift-0) EXTRA=(--task IsaacContrib-Lift-Mug-Trossen-Plant-Play-v0) ;;
   lift-1) EXTRA=(--task IsaacContrib-Lift-Mug-Trossen-Plant-Distill-Play-v0) ;;
-  board-0|tree-0) ;;
+  board-0) ;;
+  tree-0)
+    if [[ "$S2R_RIG_PROFILE" = slow && "${S2R_HANG_DISCOVERY:-0}" = 1 ]]; then
+      TREE_POLICY_HOME=1
+    fi ;;
   board-1) EXTRA=(--task IsaacContrib-BoardPick-Trossen-Distill-v0) ;;
   tree-1) EXTRA=(--task IsaacContrib-MugHang-Trossen-Std-Distill-v0) ;;
   tree-outcome-0) EXTRA=(--task IsaacContrib-MugHang-Trossen-Outcome-v0); TASK=tree ;;
@@ -51,7 +55,13 @@ esac
 if [ "${STUDENT:-0}" = "1" ]; then EXTRA+=(--policy "${POLICY:-own}"); fi
 case "$TASK" in
   slide|lift) STARTS=${STARTS:-home}; EXTRA+=(--seed "${SEED:-42}") ;;
-  tree) STARTS=${STARTS:-handover home} ;;
+  tree)
+    if [[ "$TREE_POLICY_HOME" = 1 ]]; then
+      STARTS=${STARTS:-home}
+      EXTRA+=(--seed "${SEED:-42}")
+    else
+      STARTS=${STARTS:-handover home}
+    fi ;;
   board)
     if [ "$S2R_RIG_PROFILE" = slow ] && [ "${STUDENT:-0}" = 0 ]; then
       STARTS=${STARTS:-pregrasp policy_home}
@@ -88,7 +98,12 @@ for START in $STARTS; do
     lift-pregrasp) PROBE=probe_rig_mug_home.py; ARGS=(--pregrasp) ;;
     tree-start) PROBE=probe_hang_policy.py; ARGS=(--tree_mass end) ;;
     tree-handover) PROBE=probe_hang_policy.py; ARGS=(--tree_mass end --approach_alpha 0.0) ;;
-    tree-home) PROBE=probe_hang_policy.py; ARGS=(--tree_mass end --handover_s 5.0 --approach_q $TREE_HOVER $TREE_HANDOVER $TREE_HANDOVER --approach_s 3.0 1.5 0.5 1.0 --fresh_handover) ;;
+    tree-home)
+      PROBE=probe_hang_policy.py
+      ARGS=(--tree_mass end)
+      if [[ "$TREE_POLICY_HOME" = 0 ]]; then
+        ARGS+=(--handover_s 5.0 --approach_q $TREE_HOVER $TREE_HANDOVER $TREE_HANDOVER --approach_s 3.0 1.5 0.5 1.0 --fresh_handover)
+      fi ;;
     board-pregrasp) PROBE=probe_board_policy_extract.py; ARGS=(--bank 1.0) ;;
     board-policy_home) PROBE=probe_board_policy_extract.py; ARGS=(--bank 0.0) ;;
     board-home)
@@ -117,14 +132,20 @@ if task in ("slide", "lift"):
         print(f"   median final tilt of successes [deg] {r['held_tilt_median_deg']}")
     print(f"   ended early {r['ended_early']} of {r['worlds']}")
 elif task == "tree":
-    if "pre-grasp" not in r["levels"]:
+    if "levels" not in r:  # --multi_episode_s reports a tally by start and episode
+        print(json.dumps(r, indent=2))
+        print(f"   {path}")
+        sys.exit(0)
+    table = "policy_home" if "policy_home" in r["levels"] else "pre-grasp"
+    if table not in r["levels"]:
         for level, record in sorted(r["levels"].items(), key=lambda pair: float(pair[0]) if pair[0] != "practice" else 0):
             if "thread_attempt" in record:
                 print(f"   level {level} entries {record['thread_attempt']}, then toppled {record['thread_then_topple']}, stable at end {record['stable_hang_at_end']}")
             print(f"   level {level} held and home {record['success_at_end']} of {record['worlds']}")
         print(f"   {path}")
         sys.exit(0)
-    row = r["levels"]["pre-grasp"]
+    row = r["levels"][table]
+    print(f"   start {table}, clamped {row['ever_clamped']}, lifted {row['ever_lifted']} of {row['worlds']}")
     end = row.get("hung_worlds_at_end", {})
     if "thread_attempt" in row:
         print(f"   entries {row['thread_attempt']}, then toppled {row['thread_then_topple']}, stable at end {row['stable_hang_at_end']} of {row['worlds']}")

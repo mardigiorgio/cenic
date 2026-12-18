@@ -60,6 +60,7 @@ def main() -> int:
         HANG_MUG_KEYPOINTS,
         HANG_PRE_INSERT_LEVEL,
         HANG_PRE_INSERT_POSE,
+        HangStdRewardsCfg,
     )
     from isaaclab_tasks.utils.hydra import resolve_task_config
     from isaaclab_tasks.utils.physics_presets import apply_solver_choice
@@ -97,7 +98,12 @@ def main() -> int:
         for _ in range(10):
             env.step(act)
         params = u.reward_manager.get_term_cfg("carry_insert").params
-        params = params.get("parameters", params)
+        if params.get("measure") == "carry_insert":
+            # This diagnostic compares the historical keypoint score across recorded poses.
+            # The teacher now uses held_approach, tested directly in test_hang_discovery.py.
+            legacy = HangStdRewardsCfg().carry_insert.params
+            legacy.update(branch_radius=params["parameters"]["branch_radius"], tip=params["parameters"]["s_range"][1])
+            params = legacy
         staged = hang.hang_carry_insert(u, **params)
         sm = {lv: float(staged[level == lv].mean()) for lv in sorted(set(level.tolist()))}
         print("[pre-insert] 0. staged term by level:", {k: round(v, 3) for k, v in sm.items()}, flush=True)

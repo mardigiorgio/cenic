@@ -5,8 +5,9 @@
 
 """Reward terms of the rig-standard mug hang (RIG_STANDARD.md).
 
-The slow profile pays for improvements in pickup and approach, then a fresh entry and increasing insertion
-depth. Practice starts and full attempts have separate metrics. The original profile is described below.
+The slow teacher learns from home. Pickup and approach depend on the pads in the mug frame and the
+live branch tip in the handle frame. A fresh entry unlocks release and a sustained return home.
+The original profile is described below.
 
 Isaac Lab lift's reach, grasp and lift terms (``standard_rewards``) carry the mug up; they stop paying once the
 handle is threaded on the branch, so holding a threaded mug earns nothing more. The approach to the branch and the
@@ -27,8 +28,10 @@ import torch
 from isaaclab.managers import ManagerTermBase, SceneEntityCfg
 from isaaclab.utils.math import quat_apply, quat_apply_inverse, quat_inv, quat_mul
 
+from ..trossen_mug_lift import rig_pick
 from ..trossen_mug_lift import standard_rewards as std
 from ..trossen_mug_lift.mdp import _finite, _pad_force_mags, mug_rim_ee_distance
+from ..trossen_mug_lift.trossen_mug_lift_env_cfg import MUG_RIM_HEIGHT, MUG_RIM_RADIUS
 from .mdp import (
     _HANDLE_X,
     _HANDLE_Z,
@@ -284,6 +287,84 @@ def hang_carry_insert(
     return _finite(paid * value)
 
 
+def rim_alignment(env, rim_height: float, rim_radius: float) -> torch.Tensor:
+    """Bring the pad faces to opposite sides of any point on the mug wall.
+
+    A closed hand over the rim, both fingers in the cup and a tangential approach can all
+    put the TCP on its target circle. Use the actual pad positions to resolve these cases.
+    """
+    pads = rig_pick.pad_positions(env)
+    middle = pads.mean(dim=1)
+    radial = torch.linalg.vector_norm(middle[:, :2], dim=1)
+    jaw = pads[:, 0] - pads[:, 1]
+    length = torch.linalg.vector_norm(jaw, dim=1)
+    alignment = (middle[:, :2] * jaw[:, :2]).sum(dim=1).abs() / (radial * length).clamp_min(1e-8)
+    radii = torch.linalg.vector_norm(pads[:, :, :2], dim=2)
+    # A finger must clear the lip on each side. The clamp itself is scored separately.
+    inside = (radii.amin(dim=1) - rig_pick.MOUTH_INNER_RADIUS).clamp_min(0)
+    outside = (rim_radius - radii.amax(dim=1)).clamp_min(0)
+    above = (pads[:, :, 2].amax(dim=1) - rim_height + 0.010).clamp_min(0)
+    below = (rim_height - 0.055 - pads[:, :, 2].amin(dim=1)).clamp_min(0)
+    wall = (rim_radius + rig_pick.MOUTH_INNER_RADIUS) / 2
+    distance = torch.hypot(radial - wall, above + below)
+    straddle = alignment.clamp_max(1) * torch.exp(-(inside + outside) / 0.008)
+    return torch.exp(-distance / 0.04) * (0.5 + 0.5 * straddle)
+
+
+def mug_clearance(env) -> torch.Tensor:
+    """Height of the lowest point of the cup cylinder above its spawn plane, in metres.
+
+    The mug origin is the centre of its base. When the mug tips, subtract the downward
+    extent of the circular cross section and use the lower of the base and rim centres.
+    """
+    mug = env.scene["object"].data
+    rise = mug.root_pos_w.torch[:, 2] - env.scene.env_origins[:, 2] - mug.default_root_state.torch[:, 2]
+    q = mug.root_quat_w.torch  # xyzw
+    upright = (1.0 - 2.0 * q[:, :2].square().sum(dim=1)).clamp(-1.0, 1.0)
+    radial_drop = MUG_RIM_RADIUS * (1.0 - upright.square()).clamp_min(0.0).sqrt()
+    return rise + MUG_RIM_HEIGHT * upright.clamp_max(0.0) - radial_drop
+
+
+def clamped_lift(env, target_rise, sensor_name, threshold=0.01, gate="clamp"):
+    """Credit each millimetre of clearance up to the carry height while the pads oppose each other."""
+    held = std.object_held(env, sensor_name, threshold, gate)
+    return held * (mug_clearance(env) / target_rise).clamp(0.0, 1.0)
+
+
+def tip_alignment(tip, direction, branch_radius: float) -> torch.Tensor:
+    """Approach score in [0, 1] from the branch tip and unit axis in the mug frame.
+
+    The wide kernel brings the loop to the free end. The narrow kernel rewards lining up
+    the opening before crossing. Project the cylinder onto the loop plane so an oblique
+    branch has less clearance. No particular wrist pose or roll about the branch is required.
+    """
+    delta = tip - _geometry_like(_LOOP_CENTER_B, tip)
+    distance = torch.linalg.vector_norm(delta, dim=1)
+    normal = direction[:, 1].abs().clamp_max(1)
+    slope = direction[:, ::2] / torch.where(normal > 1e-5, direction[:, 1], 1.0)[:, None]
+    opening = _geometry_like((_HANDLE_X, _HANDLE_Z), tip)
+    half = 0.5 * (opening[:, 1] - opening[:, 0])
+    room = half - branch_radius * torch.sqrt(1.0 + slope.square())
+    offset = tip[:, ::2] - tip[:, 1:2] * slope - opening.mean(dim=1)
+    error = (offset / room.clamp_min(1e-6)).square().sum(dim=1)
+    fit = torch.exp(-0.5 * error) * (room > 0).all(dim=1)
+    # On the shaft side of the plane, a near miss must not outrank a clear approach.
+    outside = tip[:, 1] * direction[:, 1] <= 0
+    coarse = 1.0 - torch.tanh(distance / 0.35)
+    fine = torch.exp(-distance / 0.06) * normal
+    return 0.5 * coarse + 0.3 * fine + 0.2 * fine * fit * outside
+
+
+def held_approach(env, branch_base_env, branch_axis_env, s_range, branch_radius) -> torch.Tensor:
+    """Only the lifted mug can earn carry progress. Entry and depth have their own measure."""
+    obj = env.scene["object"].data
+    p, q = obj.root_pos_w.torch - env.scene.env_origins, obj.root_quat_w.torch
+    base, axis = branch_frame(env, branch_base_env, branch_axis_env, p)
+    tip = quat_apply_inverse(q, base + s_range[1] * axis - p)
+    score = tip_alignment(tip, quat_apply_inverse(q, axis), branch_radius)
+    return (env.reward_manager.get_term_cfg("lifted").func.current >= 1.0) * score
+
+
 class best_progress(ManagerTermBase):
     """Pay only increases above the episode's previous best, in units per episode.
 
@@ -292,29 +373,30 @@ class best_progress(ManagerTermBase):
     """
 
     _measures = {
-        "reach": hang_reach,
+        "reach": rim_alignment,
         "reach_coarse": hang_reach,
         "grasp": std.object_held,
-        "lifted": std.object_lifted_held,
-        "carry_insert": hang_carry_insert,
+        "lifted": clamped_lift,
+        "carry_insert": held_approach,
     }
 
     def __init__(self, cfg, env):
         super().__init__(cfg, env)
         self._best = torch.zeros(env.num_envs, device=env.device)
         self._first = torch.ones_like(self._best, dtype=torch.bool)
+        self.current = torch.zeros_like(self._best)
 
     def reset(self, env_ids=None):
         ids = slice(None) if env_ids is None else env_ids
         self._first[ids] = True
         self._best[ids] = 0.0
+        self.current[ids] = 0.0
 
     def __call__(self, env, measure: str, parameters: dict):
         value = _finite(self._measures[measure](env, **parameters))
-        if measure == "carry_insert":
-            # Reserve insertion and depth credit for the crossing detector, which also checks
-            # that the mug moved. A passing branch alone must not grant the second stage.
-            value = value.clamp_max(1.5)
+        # The lift runs before carry and entry. Both need the current clamp and clearance,
+        # even when the reward for reaching that height has already been paid.
+        self.current.copy_(value)
         gain = (value - self._best).clamp_min(0.0)
         self._best[:] = torch.maximum(self._best, value)
         reward = torch.where(self._first | env.reset_terminated, 0.0, gain)
@@ -346,7 +428,7 @@ class discovery_tree_motion(std.free_body_path):
 
 
 class thread_discovery(ManagerTermBase):
-    """A fresh tip crossing earns a one-off reward, even on the step the tree goes over.
+    """Pay once for a fresh entry and new depth. A failure forfeits the insertion credit.
 
     Remember the tip from just outside the handle. Both that point and the live tip must pass the
     plane so moving the tree onto a stationary mug cannot earn entry or additional depth.
@@ -360,6 +442,7 @@ class thread_discovery(ManagerTermBase):
         self._armed = torch.zeros_like(self._recent, dtype=torch.bool)
         self._depth = torch.zeros(env.num_envs, device=env.device)
         self.inserted = torch.zeros_like(self._armed)
+        self.engaged = torch.zeros_like(self._armed)  # unbroken thread since a valid entry
         # Retain these two samples across auto-reset for the policy probe.
         self.entered_now = torch.zeros_like(self._armed)
         self.threaded_now = torch.zeros_like(self._armed)
@@ -370,6 +453,7 @@ class thread_discovery(ManagerTermBase):
         self._armed[ids] = False
         self._depth[ids] = 0.0
         self.inserted[ids] = False
+        self.engaged[ids] = False
 
     def __call__(
         self,
@@ -377,37 +461,42 @@ class thread_discovery(ManagerTermBase):
         branch_base_env,
         branch_axis_env,
         s_range,
-        sensor_name,
-        threshold,
-        gate,
         entry_reward: float,
         depth_reward: float,
         depth_m: float,
     ):
         threaded, station, direction, tip = handle_crossing(env, branch_base_env, branch_axis_env, s_range)
         self.threaded_now[:] = threaded
-        held = std.object_lifted_held(env, 0.04, sensor_name, threshold, gate).bool()
+        held = env.reward_manager.get_term_cfg("lifted").func.current >= 1.0
         self._recent[:] = torch.where(held, 4, (self._recent - 1).clamp_min(0))
         # Require the mug to approach from the free end. Reject grazing intersections.
         dy = direction[:, 1]
         outside = held & (dy.abs() > 0.45) & (station > s_range[1] + 0.001)
-        self._armed[:] = (self._armed | outside) & (self._recent > 0)
+        # After withdrawing, require another approach from outside before a new hang can count.
+        self._armed[:] = (outside | (self._armed & (~self.engaged | threaded))) & (self._recent > 0)
         self._tip[:] = torch.where(outside[:, None], tip, self._tip)
         obj = env.scene["object"].data
         old_tip_y = quat_apply_inverse(obj.root_quat_w.torch, self._tip - obj.root_pos_w.torch)[:, 1]
         depth = torch.minimum(s_range[1] - station, old_tip_y / torch.where(dy.abs() > 0.45, dy, 1.0))
         valid = self._armed & threaded & (dy.abs() > 0.45) & (depth > 0.0)
+        # Keep failed attempts in the probe's statistics, even on the terminal sample.
+        failed = env.reset_terminated
         tm = env.termination_manager
-        valid &= ~env.reset_terminated | tm.get_term("tree_toppled")
+        attempt = valid & ~self.inserted & (~failed | tm.get_term("tree_toppled"))
         for name in ("robot_abnormal", "physics_diverged", "command_fault"):
             if name in tm.active_terms:
-                valid &= ~tm.get_term(name)
-        self.entered_now[:] = valid & ~self.inserted
+                attempt &= ~tm.get_term(name)
+        self.entered_now[:] = attempt
+        valid &= ~failed
+        self.engaged[:] = (self.engaged | valid) & threaded & ~failed
+        # The manager multiplies by dt. Subtract prior entry and depth credit if the tree
+        # falls one or more steps later. A normal horizon is a truncation, not a failure.
+        previous = entry_reward * self.inserted + depth_reward * self._depth
         self.inserted |= valid
         fraction = torch.where(valid, (depth / depth_m).clamp(0.0, 1.0), 0.0)
-        gain = (fraction - self._depth).clamp_min(0.0)
-        self._depth += gain
-        return (entry_reward * self.entered_now + depth_reward * gain) / env.step_dt
+        self._depth[:] = torch.maximum(self._depth, fraction)
+        current = entry_reward * self.inserted + depth_reward * self._depth
+        return (torch.where(failed, 0.0, current) - previous) / env.step_dt
 
 
 def _loop_centre(env: ManagerBasedRLEnv) -> torch.Tensor:
@@ -636,7 +725,7 @@ class hung_released(ManagerTermBase):
         upright = tree_tilt(env) < max_tree_tilt
         if require_entry:
             progress = env.reward_manager.get_term_cfg("progress").func
-            threaded = progress.threaded_now & progress.inserted & ~env.reset_terminated
+            threaded = progress.engaged
         else:
             threaded = branch_through_handle(env, branch_base_env, branch_axis_env, s_range)
         hung = threaded & released & calm & on_tree & upright
@@ -655,13 +744,37 @@ class hung_released(ManagerTermBase):
         if require_entry:
             self._episode[:, 0] = True
             self._episode[:, 1] = getattr(env, "_held_started", False)
-            self._episode[:, 2] = progress.inserted
-            self._episode[:, 3] = progress.inserted & env.termination_manager.get_term("tree_toppled")
+            attempted = progress.inserted | progress.entered_now
+            self._episode[:, 2] = attempted
+            self._episode[:, 3] = attempted & env.termination_manager.get_term("tree_toppled")
             self._episode[:, 4] = self._stable
             self._episode[:, 5] = self._home_stable
         # In discovery mode both hang and home income start after a full continuous hold.
         self._holds = self._stable if require_entry else hung
         return self._holds.float()
+
+
+class settle_progress(ManagerTermBase):
+    """Give feedback on the first supported release, before waiting a full second.
+
+    Pay for the longest uninterrupted hang so far. Losing contact and rebuilding
+    the same streak earns nothing. The second window also requires the arm at home.
+    """
+
+    def __init__(self, cfg, env):
+        super().__init__(cfg, env)
+        self._best = torch.zeros(env.num_envs, 2, device=env.device)
+
+    def reset(self, env_ids=None):
+        self._best[slice(None) if env_ids is None else env_ids] = 0.0
+
+    def __call__(self, env, success_term: str):
+        cfg = env.reward_manager.get_term_cfg(success_term)
+        counts = torch.stack((cfg.func._count, cfg.func._home_count), dim=1)
+        fraction = (counts / cfg.params["hold_steps"]).clamp_max(1.0)
+        gain = (fraction - self._best).clamp_min(0.0)
+        self._best += gain
+        return torch.where(env.reset_terminated, 0.0, gain.sum(dim=1)) / env.step_dt
 
 
 def reset_held_start(
@@ -677,6 +790,12 @@ def reset_held_start(
 ):
     """The hang's near-goal starts (``standard_rewards.reset_held_start``): the recorded states hold for the tree's
     authored pose, so the tree of a selected env goes back to it after its placement randomization."""
+    if fraction == 0.0:
+        # No trajectory sampling or writes to the robot, mug or tree on policy-only resets.
+        if not hasattr(env, record_as):
+            setattr(env, record_as, torch.zeros(env.num_envs, dtype=torch.bool, device=env.device))
+        getattr(env, record_as)[env_ids] = False
+        return
     std.reset_held_start(
         env,
         env_ids,

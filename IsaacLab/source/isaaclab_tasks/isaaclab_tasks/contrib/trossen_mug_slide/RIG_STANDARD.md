@@ -85,6 +85,7 @@ return moves and two training iterations per task. They do not command a robot.
 python scripts/deploy/test_rig_command_profile.py
 python scripts/deploy/test_rig_runtime.py
 python scripts/probes/test_rig_delivery.py
+python scripts/probes/test_hang_discovery.py
 scripts/experiments/trossen_rig_smoke.sh
 ```
 
@@ -111,7 +112,7 @@ lead, runtime disagreement and sampled simulated joint velocities separately.
 |---|---:|---:|---|
 | Slide | 12 s | 0 s | Mug upright, quiet and within 5 cm of goal, arm quiet at home |
 | Lift | 10 s | 0 s | Mug raised over 4 cm, clamped and within 5 cm of goal |
-| Mug tree | 20 s | 5 s | Mug hanging at rest, hand released and arm at home |
+| Mug tree PPO | 25 s | 0 s | Mug hanging at rest, hand released and arm at home |
 | Cutting board | 18 s | 0 s for `policy_home`, 5 s for `home` | Both pads gripping the board fully, pinch point within 5 cm |
 
 The exporter compares raw actions, arm goals, gripper latch and the final arm
@@ -167,8 +168,8 @@ independent verification on the rig. These software checks are not a safety syst
 
 - The slide return reward now requires the mug to remain settled at the goal.
 - The lift teacher and student start every training episode at home.
-- Board and tree each use 30% practice starts by default, drawn from existing simulated
-  poses. The tree also interpolates poses along the last part of the approach.
+- The board uses 30% practice starts. The slow mug-tree teacher learns from home
+  with the mug on the table in every world.
 - The board curriculum advances on a sustained full-pad hold at the goal.
 - The tree curriculum uses a 0.55 to 1.0 kg starting bracket and progresses to the
   configured target bracket. Insertion guidance projects the branch radius through
@@ -286,40 +287,56 @@ TASK=board STARTS="pregrasp policy_home" CKPT="$CKPT" scripts/experiments/trosse
 
 ### Reading mug-tree results
 
-The slow `TASK=tree` launcher sets `S2R_HANG_DISCOVERY=1`. The default practice
-starts put the clamped mug 3.5 to 108 mm outside the branch tip. Set
-`S2R_HANG_DISCOVERY=0` to compare with the earlier reward and start distribution
-under the same command limits. Use a fresh run when comparing learning curves.
+The slow `TASK=tree` teacher (`S2R_HANG_DISCOVERY=1`) controls all 25 seconds
+from the first action. The arm resets at home with its action offset at home.
+There is no recorded start, handover motion or object-following reset. Start
+a fresh run because earlier checkpoints used a different action offset.
+The existing rig student and the alternative `tree-outcome` task still use
+their own handover and reset conventions.
 
-Pickup and approach pay only for improvements over the episode's previous best.
-The first entry pays 30 once and the first 20 mm of increasing depth pay up to 20
-more. The branch must cross the handle opening while the mug is held or within
-three steps of losing the grip. The mug must also pass the tip's previous position.
-Tree motion costs up to 20 per episode. The tilt and shift limits still end an
-episode, and a failed attempt keeps its entry reward. A released, supported,
-settled hang pays only after 30 continuous control steps.
+| Progress | Maximum points per episode | What earns credit |
+|---|---:|---|
+| Approach | 12 + 12 | Move toward the rim, then straddle the wall with the pad faces in the mug frame |
+| Pickup | 10 + 12 | Apply an opposing clamp and lift through the first 4 cm |
+| Carry | 45 | Bring the lifted handle to the live tip and align the opening with the projected branch cylinder |
+| Insertion | 30 + 20 | Pass the free end through the opening and increase insertion depth up to 2 cm |
+| Settling | 20 + 20 | Extend the longest continuous released hang and the longest simultaneous hang at home, each up to 30 steps |
 
-Training logs use the last completed episode per world. The following rates
-cover starts with the mug on the table. The corresponding `Metrics/practice_*`
-series cover the saved and interpolated starts separately.
+The first sample establishes the baseline for approach, pickup and carry.
+Only improvements over previous bests pay. Lift height measures the clearance
+of the cup cylinder above its spawn plane, accounting for tilt. Entry requires
+a clamped lift within the last three steps and crossing both the live tip and
+its previous location. A failure subtracts any insertion points awarded earlier
+in the episode. PPO discounts that later deduction. A withdrawal breaks the
+hang until the policy threads the mug again. The tree motion cost still saturates
+at 20 points and the tilt and shift limits still apply.
 
-| Metric | What counts |
-|---|---|
-| `Metrics/thread_attempt` | The policy earned a fresh entry during the episode |
-| `Metrics/thread_then_topple` | Entry and a tilt or shift termination in the same episode, including the same step |
-| `Metrics/hang_success` | A continuous hang over the last 30 steps of a surviving episode |
-| `Metrics/hung_and_home` | The same final hang with the arm home throughout |
+The ongoing hang and home rewards start after 30 continuous steps of a
+supported, released, calm hang on an upright tree. They stop if the hang
+breaks. The arm must stay within 0.2 rad of home throughout the last second
+to complete the task. The training log reports `Metrics/thread_attempt`,
+`Metrics/thread_then_topple`, `Metrics/hang_success` and
+`Metrics/hung_and_home`. The first two include attempts that topple the
+tree on entry even though they earn no insertion reward.
 
-The policy probe retains `hung` for any earlier sustained hang. Use
-`stable_hang_at_end` for the final hang and `success_at_end` for the full task.
-To inspect contact exploration in isolation, run the following from `IsaacLab`
-with `CKPT` set to a teacher checkpoint.
+Run the following from `IsaacLab` in the repository environment. The smoke
+check runs two PPO updates. The next command starts training from scratch.
+Use the actual checkpoint path for `CKPT` when evaluating.
 
 ```bash
-TASK=tree STARTS=start CKPT="$CKPT" TAG_SUFFIX=-practice \
-  PROBE_ARGS="--stochastic --held_level 2.35 2.4 2.5 2.75 3 4 5 --seconds 2" \
-  scripts/experiments/trossen_rig_standard_eval.sh
+python scripts/probes/test_hang_discovery.py
+SMOKE=1 TASK=tree scripts/experiments/trossen_rig_standard.sh
+TASK=tree DETACH=0 scripts/experiments/trossen_rig_standard.sh
+TASK=tree CKPT="$CKPT" SEED=43 TAG_SUFFIX=-s43 scripts/experiments/trossen_rig_standard_eval.sh
 ```
+
+For the state-policy baseline, compare deterministic evaluations on multiple
+held-out seeds with the final tree mass range. Read `levels.policy_home` in
+each JSON report. Compare `ever_clamped`, `ever_lifted`, `thread_attempt`,
+`thread_then_topple`, `stable_hang_at_end` and `success_at_end` against
+`worlds`. Only the last success count requires both the hang and the return
+home. Review motion and early terminations before moving on to perception.
+The reward weights and success rate still need validation in simulation.
 
 ## 7. Board and tree with every body free (2026-12-10)
 
@@ -332,7 +349,7 @@ fixed-step ICF (1/450 s) from one launcher and are judged by one evaluation scri
 | Config | `trossen_plate_rack/trossen_plate_rack_env_cfg.py` | `trossen_mug_tree/trossen_sim2real_cfg.py` (`TrossenMugHangStdEnvCfg`) |
 | Rewards | `trossen_mug_lift/standard_rewards.py` | the same, and `trossen_mug_tree/standard_hang.py` |
 | Recorded starts | `trossen_plate_rack/data/board_held_starts.json` | `trossen_mug_tree/data/hang_held_starts.json` |
-| Episode starts | the pre-grasp, walked back to home as the policy succeeds (`grow_approach`) | the upper part of the line from the handover pose (fingertips above the rim) toward the pre-grasp, not following the mug's placement, action anchor the nominal pre-grasp; the move from home to the handover pose is scripted, in free space (a hover, then down), and the policy starts there as at an episode start |
+| Episode starts | the pre-grasp, walked back to home as the policy succeeds (`grow_approach`) | slow PPO starts at home with the mug on the table. Recorded starts are available to the older configurations and diagnostic probes |
 | After success | holds the board at the goal | lets go and returns the arm to home |
 
 Train, from scratch (detached; the log goes to `../runlogs/rig_standard`; refuses to start beside another run):
@@ -386,8 +403,7 @@ TASK=tree-outcome scripts/experiments/trossen_rig_standard.sh
   fails under each of its `--break` damages; with `--checkpoint` it reports what an existing policy would be paid;
   with `--learner` it builds the task's learner and steps it without an update.
 
-Evaluate a checkpoint (the policy's mean action, no viewer, 256 worlds, from the pre-grasp and from home; the tree on
-its real mass bracket, from its handover pose and from home). This is the gate, not the training curves:
+The slow tree evaluation runs the checkpoint's mean action from home for 256 worlds with the final tree mass range.
 
 ```
 TASK=tree CKPT=logs/rsl_rl/trossen_mug_lift/<run>/model_N.pt scripts/experiments/trossen_rig_standard_eval.sh

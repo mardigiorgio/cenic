@@ -256,6 +256,7 @@ def main() -> int:
         HANG_APPROACH_SPEED_CAP,
         HANG_APPROACH_SPEED_FLOOR,
         HANG_APPROACH_TIME_S,
+        HANG_HANDOVER_ARM_Q,
         HANG_HOME_TOL,
         HANG_MUG_KEYPOINTS,
         HANG_PRE_INSERT_POSE,
@@ -274,8 +275,7 @@ def main() -> int:
         if not args_cli.train_cfg:
             env_cfg.observations.policy.enable_corruption = False
             env_cfg.curriculum = None
-            # every world a table start, on the stretch of the descent line the task's own table starts use
-            env_cfg.events.reset_arm_grasp_bank.params["bank_fraction"] = 1.0
+            # Preserve the configured table start and action offset. The slow teacher starts at home.
             env_cfg.events.reset_held_start.params["fraction"] = 0.0
         # the bodies' placement errors as a fraction of the task's own ranges; without the option, the fraction the
         # task's cfg runs under
@@ -290,6 +290,15 @@ def main() -> int:
         if args_cli.no_viz:
             env_cfg.sim.visualizer_cfgs = []
         if args_cli.approach_alpha is not None:
+            # An explicit diagnostic can still start on the historical descent line.
+            bank.params.update(
+                bank_fraction=1.0,
+                anchor_pose={
+                    **bank_pose,
+                    **{f"follower_left_joint_{i}": q for i, q in enumerate(HANG_HANDOVER_ARM_Q)},
+                },
+                offset_at_target=True,
+            )
             bank.params["alpha_min"] = args_cli.approach_alpha
             bank.params["alpha_max"] = args_cli.approach_alpha
         if args_cli.no_track:
@@ -339,6 +348,8 @@ def main() -> int:
             levels = [starts[k] for k in args_cli.held_level]
             env_cfg.events.reset_held_start.params["fraction"] = 1.0
             env_cfg.events.reset_held_start.params["trajectory"] = levels
+        from_home = bank.params["bank_fraction"] == 0.0 and bank.params.get("anchor_pose") is None
+        table_start = "policy_home" if from_home and not args_cli.handover_s else "pre-grasp"
         if args_cli.seed is not None:
             env_cfg.seed = args_cli.seed
         braked = bool(getattr(env_cfg.actions.arm_action, "cmd_brake", False))
@@ -469,7 +480,7 @@ def main() -> int:
                         cause[tmm.get_term(name) & (cause < 0)] = i
                     for e in torch.nonzero(done).flatten().tolist():
                         key = (
-                            "recorded start" if bool(held_prev[e]) else "pre-grasp start",
+                            "recorded start" if bool(held_prev[e]) else f"{table_start} start",
                             "first episode" if int(ep_no[e]) == 0 else "later episodes",
                         )
                         row = tally.setdefault(key, {"episodes": 0, "hung": 0})
@@ -501,7 +512,7 @@ def main() -> int:
             if label_err is not None:
                 le = {k: v.view(2, le_bins).cpu() for k, v in label_err.items()}
                 w_arm, w_grip = len(le_arm) / am_le.total_action_dim, (le_g1 - le_g0) / am_le.total_action_dim
-                for kind, name in enumerate(("pre-grasp start", "recorded start")):
+                for kind, name in enumerate((f"{table_start} start", "recorded start")):
                     cnt = le["n"][kind].clamp(min=1.0)
                     total = float(le["n"][kind].sum().clamp(min=1.0))
                     arm_all, grip_all = float(le["arm"][kind].sum()) / total, float(le["grip"][kind].sum()) / total
@@ -815,7 +826,8 @@ def main() -> int:
             newly = latched & live & ~ever["hung"]
             hung_step[newly] = step
             ever["held"] |= held & live
-            ever["lifted"] |= (rise > 0.04) & held & live
+            lifted = (hang.mug_clearance(u) >= 0.04) if discovery else (rise > 0.04)
+            ever["lifted"] |= lifted & held & live
             if discovery:
                 attempted |= entry.entered_now & alive
                 ever["threaded"] |= entry.threaded_now & alive
@@ -830,7 +842,7 @@ def main() -> int:
                 in_q = _qmul(_qconj(qw), obj.data.root_quat_w.torch)
                 in_p = _qapply(_qconj(qw), obj.data.root_pos_w.torch - robot_h.data.body_pos_w.torch[:, wrist_h])
             if args_cli.per_env_out:
-                first = (rise > 0.04) & held & live & (hand["lift_step"] < 0)
+                first = lifted & held & live & (hand["lift_step"] < 0)
                 hand["lift_q"][first], hand["lift_p"][first] = in_q[first], in_p[first]
                 hand["lift_step"][first] = float(step)
                 on = held & live
@@ -1294,7 +1306,7 @@ def main() -> int:
                 row["carried_not_hung_at_end"]["arm_joints_median"] = [
                     round(float(x), 3) for x in q_arm[stuck].median(dim=0).values
                 ]
-            label = {-1: "pre-grasp", -2: "practice"}[g] if levels is None else f"{g:g}"
+            label = {-1: table_start, -2: "practice"}[g] if levels is None else f"{g:g}"
             report["levels"][label] = row
             print(f"[hang-policy] start {label}: {json.dumps(row)}", flush=True)
         if feed is not None:

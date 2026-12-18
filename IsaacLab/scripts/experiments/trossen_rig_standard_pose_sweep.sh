@@ -32,7 +32,10 @@ TREE_HOVER="0.042 1.9697 1.8122 -0.9875 0.0 -0.043"
 TREE_HANDOVER="0.042 1.9561 1.6759 -0.8648 0.0 -0.043"
 if [ "$TASK" = "tree" ]; then
   PROBE=probe_hang_policy.py
-  BASE=(--tree_mass end --handover_s 5.0 --approach_q $TREE_HOVER $TREE_HANDOVER $TREE_HANDOVER --approach_s 3.0 1.5 0.5 1.0 --fresh_handover)
+  BASE=(--tree_mass end)
+  if [[ "$S2R_RIG_PROFILE" != slow || "${S2R_HANG_DISCOVERY:-0}" != 1 ]]; then
+    BASE+=(--handover_s 5.0 --approach_q $TREE_HOVER $TREE_HANDOVER $TREE_HANDOVER --approach_s 3.0 1.5 0.5 1.0 --fresh_handover)
+  fi
   GOAL="--goal_from_perception"
 else
   PROBE=probe_board_policy_extract.py
@@ -113,7 +116,7 @@ for path in paths:
     feed = r.get("pose_feed", {})
     obj, goal = feed.get("object", {}), feed.get("goal")
     if task == "tree":
-        row = r["levels"]["pre-grasp"]
+        row = r["levels"].get("policy_home") or r["levels"]["pre-grasp"]
         done, of = row.get("success_at_end", row["hung"]), row["worlds"]
         ended = {k: v for k, v in row["not_hung"].items() if v}
     else:

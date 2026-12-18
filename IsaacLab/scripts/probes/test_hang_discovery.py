@@ -45,22 +45,137 @@ class DiscoveryTest(unittest.TestCase):
         )
         self.gate = dict(branch_base_env=(0.0, 0.0, 0.0), branch_axis_env=(0.0, 1.0, 0.0), s_range=(-0.005, 0.1))
         self.term = hang.thread_discovery(State(), self.env)
-        self.env.reward_manager = State(get_term_cfg=lambda name: State(func=self.term))
-        mock = patch.object(hang.std, "object_lifted_held", return_value=self.held)
-        mock.start()
-        self.addCleanup(mock.stop)
+        self.terms = {"progress": State(func=self.term), "lifted": State(func=State(current=self.held))}
+        self.env.reward_manager = State(get_term_cfg=self.terms.get)
 
     def advance(self):
         return self.env.step_dt * self.term(
             self.env,
             **self.gate,
-            sensor_name="pads",
-            threshold=0.01,
-            gate="clamp",
             entry_reward=30.0,
             depth_reward=20.0,
             depth_m=0.02,
         )
+
+    def test_teacher_and_play_start_at_home(self):
+        with patch.object(cfg, "_HANG_DISCOVERY", True), patch.object(cfg, "_SLOW_RIG", True):
+            for cls in (cfg.TrossenMugHangStdEnvCfg, cfg.TrossenMugHangStdEnvCfg_PLAY):
+                task = cls()
+                bank = task.events.reset_arm_grasp_bank.params
+                self.assertEqual(bank["bank_fraction"], 0.0)
+                self.assertIsNone(bank["anchor_pose"])
+                self.assertIsNone(bank["home_offset_pose"])
+                self.assertFalse(bank["offset_at_target"])
+                self.assertIsNone(bank["track_object_xy"])
+                self.assertIsNone(task.curriculum.grow_approach)
+                self.assertEqual(task.events.reset_held_start.params["fraction"], 0.0)
+                self.assertEqual(task.events.reset_held_start.params["trajectory"], [])
+                self.assertNotIn("target_pose_env", task.rewards.carry_insert.params["parameters"])
+                names = list(vars(task.rewards))
+                for first, second in (
+                    ("lifted", "carry_insert"),
+                    ("lifted", "progress"),
+                    ("progress", "hung"),
+                    ("hung", "settling"),
+                ):
+                    self.assertLess(names.index(first), names.index(second))
+                self.assertEqual(task.episode_length_s, 25.0)
+
+    def test_no_held_reset_leaves_worlds_untouched(self):
+        self.env._held_started.fill_(True)
+        with patch.object(hang.std, "reset_held_start") as reset:
+            hang.reset_held_start(self.env, torch.tensor([0, 2]), {}, 0.0, [])
+            reset.assert_not_called()
+        self.assertEqual(self.env._held_started.tolist(), [False, True, False])
+
+    def test_pad_alignment_rewards_straddling_on_either_side(self):
+        pads = torch.tensor(
+            [
+                [[0.025, 0.0, 0.07], [0.050, 0.0, 0.07]],
+                [[0.000, -0.050, 0.07], [0.000, -0.025, 0.07]],
+                [[0.0375, -0.0125, 0.07], [0.0375, 0.0125, 0.07]],
+            ]
+        )
+        with patch.object(hang.rig_pick, "pad_positions", return_value=pads):
+            scores = hang.rim_alignment(self.env, 0.097, 0.04)
+            torch.testing.assert_close(scores[:2], torch.ones(2))
+            self.assertLess(scores[2], scores[0])
+            pads[0, :, 2] += 0.08
+            pads[1, :, 1] *= 0.5
+            self.assertTrue((hang.rim_alignment(self.env, 0.097, 0.04)[:2] < scores[:2]).all())
+
+    def test_lift_progress_is_continuous_and_requires_a_clamp(self):
+        self.env.scene["object"].data.default_root_state = State(torch=torch.zeros(3, 7))
+        self.xyz[:, 2] = torch.tensor([0.01, 0.02, 0.06])
+        self.held[2] = 0.0
+        with patch.object(hang.std, "object_held", return_value=self.held):
+            value = hang.best_progress._measures["lifted"](self.env, target_rise=0.04, sensor_name="pads")
+        torch.testing.assert_close(value, torch.tensor([0.25, 0.5, 0.0]))
+
+    def test_tipping_is_not_a_lift_and_carry_needs_current_clearance(self):
+        mug = self.env.scene["object"].data
+        mug.default_root_state = State(torch=torch.zeros(3, 7))
+        # A sideways cup on its wall, an inverted cup on its rim, a sideways cup 5 cm clear.
+        self.xyz[:, 2] = torch.tensor([0.040, 0.097, 0.090])
+        half = 0.5**0.5
+        mug.root_quat_w.torch[:] = torch.tensor([[half, 0, 0, half], [1, 0, 0, 0], [0, half, 0, half]])
+        lift = hang.best_progress(State(), self.env)
+        self.terms["lifted"].func = lift
+        with patch.object(hang.std, "object_held", return_value=self.held):
+            lift(self.env, "lifted", {"target_rise": 0.04, **cfg._HELD})
+            torch.testing.assert_close(lift.current, torch.tensor([0.0, 0.0, 1.0]))
+            score = hang.held_approach(self.env, **self.gate, branch_radius=0.00455)
+            self.assertEqual((score > 0).tolist(), [False, False, True])
+            self.held.zero_()
+            lift(self.env, "lifted", {"target_rise": 0.04, **cfg._HELD})
+            self.assertFalse(hang.held_approach(self.env, **self.gate, branch_radius=0.00455).any())
+
+    def test_approach_orders_clearance_and_rejects_grazing(self):
+        tip = torch.tensor(hang._LOOP_CENTER_B).repeat(5, 1)
+        tip[:, 1] = -0.002
+        tip[1, 0] += 0.006  # closer to the edge than the cylinder radius
+        tip[2, 0] += 0.020
+        axis = torch.tensor([[0.0, 1.0, 0.0]]).repeat(5, 1)
+        axis[3] = torch.tensor([1.0, 0.0, 0.0])
+        axis[4] *= -1
+        tip[4, 1] *= -1
+        value = hang.tip_alignment(tip, axis, 0.00455)
+        self.assertTrue(torch.isfinite(value).all())
+        self.assertTrue(1 >= value[0] > value[1] > value[2] > value[3] >= 0)
+        torch.testing.assert_close(value[0], value[4])
+
+    def test_carry_and_entry_follow_live_tree_and_environment_origins(self):
+        # Each world has the same relative approach, rotated and translated independently.
+        origins = torch.tensor([[2.0, 3.0, 0.0], [0.0, 0.0, 0.0], [-4.0, 2.0, 0.0]])
+        shifts = torch.tensor([[0.12, -0.05, 0.0], [0.0, 0.0, 0.0], [-0.15, 0.1, 0.0]])
+        yaw = torch.tensor([0.5, 0.0, -1.2])
+        zeros = torch.zeros_like(yaw)
+        rotation = torch.stack((zeros, zeros, (yaw / 2).sin(), (yaw / 2).cos()), dim=1)
+        scene = self.env.scene
+        scene.env_origins = origins
+        scene["object"].data.root_quat_w.torch = rotation
+        tree_pos = torch.tensor(cfg.TREE_POS).repeat(3, 1)
+        tree_quat = torch.tensor(cfg._yaw_quat_xyzw(cfg.TREE_YAW_DEG)).repeat(3, 1)
+        tree = State(
+            root_pos_w=State(torch=origins + shifts + hang.quat_apply(rotation, tree_pos)),
+            root_quat_w=State(torch=hang.quat_mul(rotation, tree_quat)),
+        )
+        scene.rigid_objects = {"tree": State(data=tree)}
+
+        def place(y):
+            p = torch.tensor([[-0.048, y, -0.059]]).repeat(3, 1)
+            self.xyz[:] = origins + shifts + hang.quat_apply(rotation, p)
+            return hang.held_approach(self.env, **self.gate, branch_radius=0.00455)
+
+        far = place(0.18)
+        close = place(0.11)
+        self.assertTrue((close > far).all())
+        torch.testing.assert_close(close, close[1].expand_as(close), atol=1e-5, rtol=1e-5)
+        self.assertFalse(self.advance().any())
+        place(0.095)
+        torch.testing.assert_close(self.advance(), torch.full((3,), 35.0), atol=0.001, rtol=0.0)
+        self.held.zero_()
+        self.assertFalse(place(0.11).any())
 
     def test_practice_starts_are_outside_the_tip(self):
         states = cfg._approach_starts()
@@ -109,10 +224,82 @@ class DiscoveryTest(unittest.TestCase):
         self.flags["tree_toppled"][:] = True
         self.flags["physics_diverged"][1] = True
         self.flags["command_fault"][2] = True
-        torch.testing.assert_close(self.advance(), torch.tensor([35.0, 0.0, 0.0]))
+        self.assertFalse(self.advance().any())
+        self.assertFalse(self.term.engaged.any())
+        self.assertFalse(self.term.inserted.any())
         self.term.reset()
         self.assertEqual(self.term.entered_now.tolist(), [True, False, False])
         self.assertFalse(self.term.inserted.any())
+
+    def test_delayed_topple_forfeits_entry_and_depth_only_in_failed_world(self):
+        self.advance()
+        self.xyz[:, 1] = 0.095
+        initial = self.advance()
+        self.env.reset_terminated[1] = self.flags["tree_toppled"][1] = True
+        torch.testing.assert_close(initial + self.advance(), torch.tensor([35.0, 0.0, 35.0]))
+        self.assertEqual(self.term.engaged.tolist(), [True, False, True])
+
+    def test_withdrawal_requires_a_fresh_entry(self):
+        self.advance()
+        self.xyz[:, 1] = 0.095
+        self.advance()
+        self.assertTrue(self.term.engaged.all())
+        self.held[:] = 0.0
+        self.xyz[:, 1] = 0.12
+        self.advance()
+        self.xyz[:, 1] = 0.095
+        self.advance()
+        self.assertTrue(self.term.inserted.all())
+        self.assertFalse(self.term.engaged.any())
+
+    def test_settling_requires_release_support_and_a_new_streak(self):
+        task = hang.hung_released(State(params={"require_entry": True}), self.env)
+        term = hang.settle_progress(State(), self.env)
+        self.terms["hung"] = State(func=task, params={"hold_steps": 4})
+        pads = torch.zeros(3, 2)
+        support = torch.ones(3, 1)
+        pads[1, 0] = 0.02
+        support[2, 0] = 0.0
+
+        def step():
+            self.advance()
+            task(self.env, "pads", "tree", 0.01, 0.25, 0.17, 4, **self.gate, require_entry=True)
+            return self.env.step_dt * term(self.env, "hung")
+
+        with (
+            patch.object(hang, "_pad_force_mags", side_effect=lambda env, name: pads if name == "pads" else support),
+            patch.object(hang, "tree_tilt", return_value=torch.zeros(3)),
+        ):
+            step()
+            self.xyz[:, 1] = 0.095
+            self.held[:] = 0.0
+            torch.testing.assert_close(step(), torch.tensor([0.25, 0.0, 0.0]))
+            pads[0, 0] = 1.0
+            self.assertFalse(step().any())
+            pads[0, 0] = 0.0
+            self.assertFalse(step().any())
+            torch.testing.assert_close(step(), torch.tensor([0.25, 0.0, 0.0]))
+            self.assertFalse(task._succeeded.any())
+            self.assertFalse(task._home_stable.any())
+
+    def test_settling_is_bounded_for_both_windows_and_resets_per_world(self):
+        counts = torch.tensor([0.0, 30.0, 30.0])
+        home = torch.tensor([0.0, 0.0, 30.0])
+        term = hang.settle_progress(State(), self.env)
+        state = State(func=State(_count=counts, _home_count=home), params={"hold_steps": 30})
+        self.env.reward_manager.get_term_cfg = lambda name: state
+
+        def step():
+            return term(self.env, "hung") * self.env.step_dt
+
+        torch.testing.assert_close(step(), torch.tensor([0.0, 1.0, 2.0]))
+        counts += 30
+        home += 30
+        torch.testing.assert_close(step(), torch.tensor([2.0, 1.0, 0.0]))
+        self.assertFalse(step().any())
+        term.reset(torch.tensor([1, 2]))
+        self.env.reset_terminated[2] = True
+        torch.testing.assert_close(step(), torch.tensor([0.0, 2.0, 0.0]))
 
     def test_only_sustained_final_hangs_count_and_sources_stay_separate(self):
         task = hang.hung_released(State(params={"require_entry": True}), self.env)

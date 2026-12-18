@@ -25,7 +25,7 @@
 #   S2R_TREE_DIFFICULTY                          tree, resumed runs: where the tree-weight curriculum stood (0 = the
 #                                                heavy start, 1 = the real weight; logged as Curriculum/tree_difficulty)
 #   S2R_HANG_DISCOUNT                            tree: the learner's discount, also used by the task's shaping term
-#   S2R_HANG_DISCOVERY=1                        slow tree: pay for new progress and tip entry, practice outside the tip
+#   S2R_HANG_DISCOVERY=1                        slow tree: policy controls the entire task from home, no practice resets
 #   S2R_HANG_RELEASED_INCOME                     tree with discovery off: income per second while threaded and released
 #   S2R_HANG_HOME_INCOME                         tree: income per second for the arm at home while the mug hangs
 #   S2R_HANG_HOME_POTENTIAL                      tree: the return home's shaping potential at home (0 = no such term)
@@ -40,7 +40,7 @@
 #   S2R_HANG_TREE_TILT_LIMIT_RAD, S2R_HANG_TREE_SHIFT_LIMIT_M   tree: lean and slide of the tree that end the episode
 #                                                (0.17 rad, 0.05 m); S2R_HANG_TREE_LIMIT_FROM_PLACEMENT=1 measures the
 #                                                slide from where the episode placed the tree, not from its nominal spot
-#   S2R_HANG_HELD_LEVELS                         tree: "<lowest>,<highest>" keeps only those levels of the recorded starts
+#   S2R_HANG_HELD_LEVELS                         legacy and outcome: keep only these levels of the recorded starts
 #                                                (below 0 = the return home); with env.events.reset_held_start.params.fraction=1.0
 #                                                a phase trains by itself
 #   S2R_HANG_STD_RANGE="<floor>,<ceiling>"       tree: range of the action noise; equal values fix it (slow profile 0.08,0.3)
@@ -95,7 +95,12 @@ case "$TASK" in
       export RSL_STD_CEILING_SCHEDULE="${RSL_STD_CEILING_SCHEDULE:-0.5@350,0.14@700,0.04@900}"
     fi ;;
   board) TASK_ID=IsaacContrib-BoardPick-Trossen-v0; DEFAULT_ITERS=1500 ;;
-  tree) TASK_ID=IsaacContrib-MugHang-Trossen-Std-v0; DEFAULT_ITERS=3000 ;;
+  tree)
+    TASK_ID=IsaacContrib-MugHang-Trossen-Std-v0
+    DEFAULT_ITERS=3000
+    if [[ "$S2R_RIG_PROFILE" = slow && "${S2R_HANG_DISCOVERY:-0}" = 1 ]]; then
+      export S2R_HANG_HELD_FRACTION=0
+    fi ;;
   tree-outcome)
     TASK_ID=IsaacContrib-MugHang-Trossen-Outcome-v0; DEFAULT_ITERS=3000
     export S2R_MEAN_ACTION_ENVS="${S2R_MEAN_ACTION_ENVS:-1}" ;;

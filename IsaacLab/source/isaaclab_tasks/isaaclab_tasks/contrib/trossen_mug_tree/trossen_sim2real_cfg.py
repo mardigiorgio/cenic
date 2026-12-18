@@ -576,7 +576,7 @@ if HANG_TREE_LOAD_POWER < 1.0 or HANG_TREE_LOAD_CAP_N <= HANG_TREE_LOAD_ALLOWANC
 # the same room on every side whatever the placement; otherwise from the tree's nominal spot.
 HANG_TREE_TILT_LIMIT = float(os.environ.get("S2R_HANG_TREE_TILT_LIMIT_RAD", "0.17"))
 HANG_TREE_SHIFT_LIMIT = float(os.environ.get("S2R_HANG_TREE_SHIFT_LIMIT_M", "0.05"))
-HANG_TREE_LIMIT_FROM_PLACEMENT = os.environ.get("S2R_HANG_TREE_LIMIT_FROM_PLACEMENT", "0") == "1"
+HANG_TREE_LIMIT_FROM_PLACEMENT = os.environ.get("S2R_HANG_TREE_LIMIT_FROM_PLACEMENT", "1" if _SLOW_RIG else "0") == "1"
 
 
 @configclass
@@ -702,10 +702,13 @@ class HangStdRewardsCfg:
 
 @configclass
 class TrossenMugHangStdEnvCfg(TrossenMugHangEnvCfg):
-    """The hang on the rig standard (RIG_STANDARD.md): the free tree with its placement and mass randomization, the mug
-    and table randomization, the identified plant with the rig gripper and the factory velocity limits (the command
-    limiter comes from S2R_CMD_*), 16 s episodes for the limited motion, starts at the deeper pre-grasp and along
-    the recorded pick and carry, and the standard hang reward whole."""
+    """The slow teacher learns the entire hang from home, including the approach and return.
+
+    The legacy and outcome configurations retain their original start distributions.
+    """
+
+    def _policy_from_home(self):
+        return self._use_discovery()
 
     def _use_discovery(self):
         return _HANG_DISCOVERY
@@ -720,7 +723,7 @@ class TrossenMugHangStdEnvCfg(TrossenMugHangEnvCfg):
             self.scene.robot.actuators[name].velocity_limit_sim = limit
         apply_rig_gripper(self)
         apply_standard_step(self)
-        if HANG_SLOW_ZONE is not None:
+        if HANG_SLOW_ZONE is not None and not self._policy_from_home():
             # the wrist near the goal branch's nominal tip: the command limiter's speed cap comes down with the distance
             arm = self.actions.arm_action
             arm.cmd_zone_body = "follower_left_link_6"
@@ -729,6 +732,8 @@ class TrossenMugHangStdEnvCfg(TrossenMugHangEnvCfg):
         # front-right view: the mug's mark, the tree and its branch, the arm reaching across
         apply_dev_video_camera(self, eye=(0.8, -0.55, 0.55), lookat=(0.05, -0.05, 0.15))
         self.episode_length_s = 20.0 if _SLOW_RIG else 16.0
+        if self._policy_from_home():
+            self.episode_length_s += 5.0  # include the approach in the policy's time budget
         # The mug stands on its mark turned by HANG_MUG_YAW_OFFSET_DEG from the lift's yaw: with the rim pinch on the
         # wall this side of the handle, the carried mug meets the branch handle-first without a half turn of the wrist
         # that would end on joint 5's limit.
@@ -746,23 +751,28 @@ class TrossenMugHangStdEnvCfg(TrossenMugHangEnvCfg):
 
             # The plant can exceed the command speed during a lift or a collision.
             self.rewards.arm_overspeed = RewTerm(func=arm_peak_speed_over_l2, weight=-10.0)
-            # Replace per-second income for a parked mug with bounded improvements. The two
-            # reach kernels, grasp, lift and carry can pay at most 2 + 2 + 4 + 10 + 45.
-            self.rewards.carry_insert.params["tip"] = HANG_BRANCH_TIP
-            for name, weight in (("reach", 2), ("reach_coarse", 2), ("grasp", 4), ("lifted", 10), ("carry_insert", 30)):
+            # Return per episode. Use the mug and the branch in the live scene.
+            # No recorded pre-insertion pose or trajectory enters the teacher reward.
+            self.rewards.reach.params = {"rim_height": MUG_RIM_HEIGHT, "rim_radius": MUG_RIM_RADIUS}
+            self.rewards.lifted.params = {"target_rise": 0.04, **_HELD}
+            self.rewards.carry_insert.params = {"branch_radius": _GOAL_BRANCH_COL[2], **_STD_GATE}
+            weights = {"reach": 12, "reach_coarse": 12, "grasp": 10, "lifted": 12, "carry_insert": 45}
+            for name, weight in weights.items():
                 measure = getattr(self.rewards, name)
                 measure.func = hang.best_progress
                 measure.params = {"measure": name, "parameters": measure.params}
                 measure.weight = float(weight)
             self.rewards.progress = RewTerm(
                 func=hang.thread_discovery,
-                params={"entry_reward": 30.0, "depth_reward": 20.0, "depth_m": 0.02, **_HELD, **_STD_GATE},
+                params={"entry_reward": 30.0, "depth_reward": 20.0, "depth_m": 0.02, **_STD_GATE},
                 weight=1.0,
             )
             self.rewards.released.weight = 0.0
             self.rewards.tree_push.func = hang.discovery_tree_motion
             self.rewards.tree_push.params["max_cost"] = 20.0
             self.rewards.hung.params["require_entry"] = True
+            # Read the two current hold counters after the hung term has run.
+            self.rewards.settling = RewTerm(func=hang.settle_progress, params={"success_term": "hung"}, weight=20.0)
             # The hung term logs the end-of-episode home window separately for each source.
             self.rewards.home.params["log_as"] = None
         if getattr(self.actions.arm_action, "cmd_brake", False):
@@ -805,22 +815,24 @@ class TrossenMugHangStdEnvCfg(TrossenMugHangEnvCfg):
         # starts open there (the joints stand at the open goal) and closing on the mug is the policy's command.
         if getattr(self.actions.gripper_action, "binary", False):
             self.actions.gripper_action.binary_open = self.events.reset_arm_grasp_bank.params["pose"][GRIPPER_JOINT]
-        # Every start that is not a recorded one is where a move from home ends without knowing where the mug stands:
-        # on the upper part of the line from the handover pose (the open fingers over the wall, their tips above the
-        # rim) toward the pre-grasp, down to HANG_START_ALPHA_MAX of it, which keeps the fingertips above the rim for
-        # every placement of the mug. The start does not follow the mug's placement and its action anchor is the
-        # nominal pre-grasp, as on the rig; the descent, the alignment with the wall and the closing are the policy's.
         bank = self.events.reset_arm_grasp_bank.params
-        bank["bank_fraction"] = 1.0
-        bank["alpha_min"] = 0.0
-        bank["alpha_max"] = HANG_START_ALPHA_MAX
         bank["track_object_xy"] = None
         bank["record_as"] = "_bank_started"
-        bank["anchor_pose"] = {
-            **bank["pose"],
-            **{f"follower_left_joint_{i}": q for i, q in enumerate(HANG_HANDOVER_ARM_Q)},
-        }
-        bank["offset_at_target"] = True
+        if self._policy_from_home():
+            # Clearing only the bank fraction would leave the handover pose as the home anchor.
+            bank.update(bank_fraction=0.0, anchor_pose=None, offset_at_target=False, home_offset_pose=None)
+        else:
+            # Historical table starts are above the rim with the action offset at the pre-grasp.
+            bank.update(
+                bank_fraction=1.0,
+                alpha_min=0.0,
+                alpha_max=HANG_START_ALPHA_MAX,
+                anchor_pose={
+                    **bank["pose"],
+                    **{f"follower_left_joint_{i}": q for i, q in enumerate(HANG_HANDOVER_ARM_Q)},
+                },
+                offset_at_target=True,
+            )
         self.curriculum.grow_approach = None
         # The start events anchor the arm's targets at each start pose; the policy sees the anchor (last, so the
         # other terms keep their places).
@@ -830,11 +842,11 @@ class TrossenMugHangStdEnvCfg(TrossenMugHangEnvCfg):
         self.observations.policy.object_position.params = {"lower": HANG_WORKSPACE_LOWER, "upper": HANG_WORKSPACE_UPPER}
         # the hang's goal follows the tree, so a camera measures it as it measures the mug
         apply_rig_actor_observations(self, measured_goal=True)
-        # For discovery, sample only the unthreaded approach. The original reference states include
-        # the pick, carry, threaded mug and (below level 0) release and return home.
-        # Defined last, so the event runs after the tree's placement randomization, which the states do not allow for.
+        # Legacy starts and explicit diagnostics use this event after the placement events.
         held = _HANG_HELD_STARTS
-        if _HANG_HELD_LEVELS:
+        if self._policy_from_home():
+            held = []  # keep the event interface for the diagnostic probes
+        elif _HANG_HELD_LEVELS:
             lowest, highest = (int(v) for v in _HANG_HELD_LEVELS.split(","))
             held = [st for st in held if lowest <= st["level"] <= highest]
             if not held:
@@ -846,9 +858,9 @@ class TrossenMugHangStdEnvCfg(TrossenMugHangEnvCfg):
             mode="reset",
             params={
                 "pose": dict(self.events.reset_arm_grasp_bank.params["pose"]),
-                "fraction": HANG_HELD_FRACTION,
+                "fraction": 0.0 if self._policy_from_home() else HANG_HELD_FRACTION,
                 "trajectory": held,
-                # the env a development clip records always shows the task from the pre-grasp
+                # Show a table start in development clips.
                 "skip_env_ids": (0,) if S2R_DEV_VIDEO else (),
             },
         )
@@ -974,7 +986,7 @@ class TrossenMugHangStdEnvCfg(TrossenMugHangEnvCfg):
                     "initial": HANG_STAGE_INITIAL,
                 },
             )
-        # the task's own success rate: the episodes that started at the pre-grasp, not the recorded ones
+        # Judge complete attempts from the table separately from any diagnostic starts.
         self.curriculum.task_success = CurrTerm(
             func=std.start_filtered_success_rate,
             params={"success_source": _HANG_SUCCESS_SOURCE, "exclude_started": "_held_started"},
@@ -989,13 +1001,13 @@ class TrossenMugHangStdEnvCfg(TrossenMugHangEnvCfg):
 
 @configclass
 class TrossenMugHangStdEnvCfg_PLAY(TrossenMugHangStdEnvCfg):
-    """Evaluation as on the rig: every episode from the pre-grasp, where the move from home hands over to the
-    policy; no recorded starts."""
+    """Evaluate from the teacher's normal table start with no recorded starts."""
 
     def __post_init__(self):
         super().__post_init__()
         self.scene.num_envs = 50
-        self.events.reset_arm_grasp_bank.params["bank_fraction"] = 1.0
+        if not self._policy_from_home():
+            self.events.reset_arm_grasp_bank.params["bank_fraction"] = 1.0
         self.events.reset_held_start.params["fraction"] = 0.0
 
 
@@ -1004,6 +1016,10 @@ class TrossenMugHangStdDistillEnvCfg(TrossenMugHangStdEnvCfg):
     """Distillation stage of the rig-standard hang: the teacher's world on the real tree, with the rig student
     (trossen_plant_cfg.apply_rig_student). The student's goal is the nominal one, the tree on its mark: the rig has
     nothing that follows the tree."""
+
+    def _policy_from_home(self):
+        # Keep the existing rig student and export contract separate from PPO training.
+        return False
 
     def teacher_adapter(self, env):
         """Called as ``adapter(teacher, obs)`` by the distillation's rollout for the student's targets."""
