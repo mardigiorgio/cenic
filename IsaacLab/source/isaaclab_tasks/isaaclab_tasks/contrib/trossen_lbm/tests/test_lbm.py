@@ -408,16 +408,42 @@ def test_fork_has_three_open_gaps_between_its_four_tines():
         previous = pts[:, 1].max()
 
 
-def test_settling_uses_each_world_own_mean_and_physical_units():
+@pytest.fixture
+def settling():
     import importlib.util
     from pathlib import Path
-
-    import numpy as np
 
     root = Path(__file__).resolve().parents[6]
     spec = importlib.util.spec_from_file_location("settling", root / "scripts/probes/compare_lbm_settling.py")
     settling = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(settling)
+    return settling
+
+
+def test_settling_window_and_paired_repetitions(settling):
+    import numpy as np
+
+    assert settling.window(180, None) == slice(150, 180)
+    assert settling.window(180, 1) == slice(30, 60)
+    for t in (-1, 6):
+        with pytest.raises(ValueError):
+            settling.window(180, t)
+    # The two worlds have different origins. Only compare within a world,
+    # counting each unordered pair of distinct trials exactly once.
+    rows = [dict(solver="icf", K=k) for k in (3, 15, 3, 15)]
+    positions = [{"fork": np.array([[x, 0, 0], [1000 + x, 0, 0]])} for x in (0, 10, 2, 12)]
+    first, cross, last = settling.matched_positions(rows, positions)
+    assert first["pairs"] == [(0, 2)]
+    assert last["pairs"] == [(1, 3)]
+    assert last["fork"]["median"] == 2
+    assert len(cross["pairs"]) == 4
+    assert cross["fork"]["median"] == 10
+    assert cross["fork"]["fraction_over_10mm"] == 0.25
+
+
+def test_settling_uses_each_world_own_mean_and_physical_units(settling):
+    import numpy as np
+
     states = np.zeros((30, 3, 13))
     states[:, :, 6] = 1
     states[:, :, 1] = [0.12, -1.4, 0.5]

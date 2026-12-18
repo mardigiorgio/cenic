@@ -57,21 +57,40 @@ Keep both utensils in the mug with the arm parked. Capture every world for six s
 
 ```bash
 export TASK=sort NUM_ENVS=64
-for k in 3 15 30 60; do
-    SOLVER=icf LBM_SUBSTEPS=$k scripts/experiments/trossen_lbm.sh settle --seconds 6 \
-        --trace_worlds 64 --trace "/tmp/still$k.npz" --output "/tmp/still$k.json"
+for solver in icf icf-adaptive; do
+    steps="3 15 30 60"
+    if [[ "$solver" = icf-adaptive ]]; then steps="3 15"; fi
+    for k in $steps; do
+        for rep in 1 2; do
+            name="/tmp/still-$solver-$k-$rep"
+            SOLVER=$solver LBM_SUBSTEPS=$k scripts/experiments/trossen_lbm.sh settle --seconds 6 \
+                --trace_worlds 64 --trace "$name.npz" --output "$name.json"
+        done
+    done
 done
-for k in 3 15; do
-    SOLVER=icf-adaptive LBM_SUBSTEPS=$k scripts/experiments/trossen_lbm.sh settle --seconds 6 \
-        --trace_worlds 64 --trace "/tmp/stilla$k.npz" --output "/tmp/stilla$k.json"
-done
-SOLVER=icf LBM_SUBSTEPS=15 scripts/experiments/trossen_lbm.sh settle --seconds 6 \
-    --trace_worlds 64 --trace /tmp/still15r.npz --output /tmp/still15r.json
-../.venv/bin/python scripts/probes/compare_lbm_settling.py /tmp/still{3,15,15r,30,60,a3,a15}.json --output /tmp/settling.json
+../.venv/bin/python scripts/probes/compare_lbm_settling.py /tmp/still-icf-*.json --start_s 1 --output /tmp/early.json
+../.venv/bin/python scripts/probes/compare_lbm_settling.py /tmp/still-icf-*.json --output /tmp/late.json
 unset TASK NUM_ENVS
 ```
 
-The comparison reports root speed and handle or rim motion over the last second at 30 Hz. It computes a separate temporal RMS for each world, then takes the median across worlds. The second table compares mean tip positions for each matched world, then reports the median and 95th percentile. Each handle sample is 45 mm along the utensil’s local X axis, near the end of the plastic grip. Replicas share a placement. Repeat at an unchanged resolution first to estimate variation between runs. ICF's GPU reductions can differ in floating point order, so a fixed seed alone does not guarantee identical contacts. None of the solvers is assumed to be ground truth.
+The comparison reports root speed and handle or rim motion over one second at 30 Hz. It defaults to the final second. `--start_s 1` examines the interval from one to two seconds after reset. It computes a separate temporal RMS for each world, then takes the median across worlds. Each handle sample is 45 mm along the utensil’s local X axis, near the end of the plastic grip.
+
+The second table compares mean tip positions at matching world indices. It pools distances from every distinct pair of trials at the specified solver and resolution settings. Two replicates per setting give one pair within each setting and four across settings. These pairs share trials. The reported percentiles and fractions describe the observed differences. ICF's GPU reductions can differ in floating point order, so a fixed seed alone does not guarantee identical contacts. None of the solvers is assumed to be ground truth.
+
+For example, on the RTX 5090 with the full hulls from `fff70be`, seed 42 and two runs of 64 worlds per setting, the matched medians from 1 to 2 s were as follows. The frequencies refer to physics steps. The arm was parked throughout.
+
+| Trial pair | Fork tip (mm) | Spoon tip (mm) | Mug rim (mm) |
+| --- | ---: | ---: | ---: |
+| ICF 450 Hz repeat | 2.35 | 1.67 | 0.11 |
+| ICF 90 vs 450 Hz | 19.33 | 11.24 | 1.90 |
+| ICF 450 vs 900 Hz | 6.91 | 2.22 | 0.18 |
+| ICF 900 vs 1800 Hz | 5.43 | 2.69 | 0.15 |
+| ICF 1800 Hz repeat | 1.18 | 0.98 | 0.05 |
+| Adaptive 450 Hz repeat | 1.83 | 1.39 | 0.17 |
+| Adaptive 90 vs 450 Hz | 5.18 | 8.07 | 0.98 |
+| Adaptive 450 vs ICF 1800 Hz | 5.28 | 3.35 | 0.17 |
+
+The differences arise before the hand arrives. Even the change from 900 to 1800 Hz exceeds the repeat variation on the fork. These measurements alone cannot tell which grip is closer to the lab setup.
 
 ## Fixtures and scoring
 
