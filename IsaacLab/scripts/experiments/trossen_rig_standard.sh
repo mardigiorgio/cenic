@@ -6,7 +6,7 @@
 #   TASK=board scripts/experiments/trossen_rig_standard.sh
 #   TASK=tree SEED=43 scripts/experiments/trossen_rig_standard.sh
 #   TASK=tree-outcome scripts/experiments/trossen_rig_standard.sh
-#   SMOKE=1 TASK=tree scripts/experiments/trossen_rig_standard.sh    # 64 envs, 2 iterations, tensorboard, foreground
+#   SMOKE=1 TASK=tree scripts/experiments/trossen_rig_standard.sh    # 64 envs, 2 iterations, W&B video, foreground
 #   TASK=tree RESUME_RUN=<run folder> RESUME_CKPT=model_1950.pt ITERS=1200 S2R_TREE_DIFFICULTY=0.45 scripts/experiments/trossen_rig_standard.sh
 #
 # TASK=slide|lift|board|tree|tree-outcome. Slow profile by default. SOLVER=icf SEED=42 NUM_ENVS=4096.
@@ -114,16 +114,18 @@ if [ -n "${RESUME_RUN:-}" ]; then
   RESUME=(--resume --load_run "$RESUME_RUN" --checkpoint "${RESUME_CKPT:?RESUME_CKPT=model_N.pt}")
   [ -f "logs/rsl_rl/trossen_mug_lift/$RESUME_RUN/$RESUME_CKPT" ] || { echo "no logs/rsl_rl/trossen_mug_lift/$RESUME_RUN/$RESUME_CKPT" >&2; exit 2; }
 fi
+VIDEO_LENGTH=420
+if [[ "$TASK" = tree && "$S2R_RIG_PROFILE" = slow && "${S2R_HANG_DISCOVERY:-0}" = 1 ]]; then
+  VIDEO_LENGTH=750  # one full 25 s episode at 30 Hz
+fi
 if [ "${SMOKE:-0}" = "1" ]; then
   NUM_ENVS=64; ITERS=2; NAME="$NAME-smoke"; DETACH=0
-  LOGGING=(--logger tensorboard)
-else
-  export S2R_DEV_VIDEO=1 S2R_DEV_VIDEO_NUM_ENVS="$NUM_ENVS"
-  LOGGING=(--logger wandb --log_project_name "$WANDB_PROJECT" --video --video_length 420 --video_interval 2400 --viz newton)
-  # the tasks are iterated one run at a time
-  if [ "${FORCE:-0}" != "1" ] && pgrep -f "reinforcement_learning/train.py" > /dev/null; then
-    echo "another train.py is running; stop it first or set FORCE=1" >&2; exit 3
-  fi
+  VIDEO_LENGTH=24   # finish the clip before the second PPO update
+fi
+export S2R_DEV_VIDEO=1 S2R_DEV_VIDEO_NUM_ENVS="$NUM_ENVS"
+LOGGING=(--logger wandb --log_project_name "$WANDB_PROJECT" --video --video_length "$VIDEO_LENGTH" --video_interval 2400 --viz newton)
+if [ "${FORCE:-0}" != "1" ] && pgrep -f "reinforcement_learning/train.py" > /dev/null; then
+  echo "another train.py is running; stop it first or set FORCE=1" >&2; exit 3
 fi
 CMD=(./isaaclab.sh -p scripts/reinforcement_learning/train.py --rl_library rsl_rl --task "$TASK_ID" --num_envs "$NUM_ENVS" --seed "$SEED" --max_iterations "$ITERS" --solver "$SOLVER" physics=newton --run_name "$NAME" "${RESUME[@]}" "${LOGGING[@]}" "$@")
 echo "== $NAME: $TASK_ID, $NUM_ENVS envs, $ITERS iterations, solver $SOLVER"
