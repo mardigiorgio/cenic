@@ -70,3 +70,16 @@ pkg=source/isaaclab_tasks/isaaclab_tasks/contrib/trossen_lbm
 ../.venv/bin/python "$pkg/assets/build.py" /path/to/lbm_eval_models-1.1.0-py3-none-any.whl --output /tmp/lbm-assets
 scripts/experiments/trossen_lbm.sh test
 ```
+
+### Shared OXO board
+
+BoardPick in the dish rack and Fruit Transfer reference the same TRI OXO plastic cutting board hull. Its dimensions are 376 × 265 × 12.75 mm. The source SDF assigns 69.7 g and friction 0.15. Check the mass against the physical lab board before hardware use. The previous BoardPick box used a density estimate of about 946 g for the whole board.
+
+The upright USD references the original hull and rotates the principal axes with it. BoardPick keeps its centred frame with the long edge horizontal and the short edge vertical. The grasp test uses the new thickness. When loading legacy BoardPick starts, the two carriages accommodate the extra thickness and the board centre rises 0.5 mm to keep the lower edge on the wire supports. The three LBM tasks never use those recordings.
+
+With the slow rig profile loaded, check that the OXO stays in the original slot using the nominal material, unperturbed rack placement, home pose and no mid-episode resets.
+
+```bash
+./isaaclab.sh -p scripts/probes/probe_board_settle.py --solver icf --num_envs 64 --seconds 4 physics=newton_mjwarp
+./isaaclab.sh -p scripts/probes/probe_board_settle.py --solver icf-adaptive --num_envs 64 --seconds 4 physics=newton_mjwarp
+```

@@ -73,6 +73,12 @@ def main() -> int:
     with launch_simulation(env_cfg, args_cli):
         n = args_cli.num_envs
         env_cfg.scene.num_envs = n
+        # Only the nominal scene at home can be compared to the authored
+        # slot. Training can move the rack, vary the material or start mid-lift.
+        for name in vars(env_cfg.events):
+            if name != "reset_all":
+                setattr(env_cfg.events, name, None)
+        env_cfg.curriculum = None
         apply_solver_choice(env_cfg, args_cli.solver)
         env = gym.make(args_cli.task, cfg=env_cfg)
         u = env.unwrapped
@@ -82,9 +88,11 @@ def main() -> int:
         spawn = torch.tensor(BOARD_SPAWN, device=u.device)
         zero = torch.zeros(n, u.action_manager.total_action_dim, device=u.device)
         steps = int(round(args_cli.seconds / u.step_dt))
+        reset = torch.zeros(n, dtype=torch.bool, device=u.device)
         with torch.inference_mode():
             for _ in range(steps):
-                env.step(zero)
+                _, _, terminated, truncated, _ = env.step(zero)
+                reset |= terminated | truncated
             pos = obj.data.root_pos_w.torch - origins
             quat = obj.data.root_quat_w.torch
             rack = u.scene.rigid_objects.get("rack")
@@ -104,6 +112,7 @@ def main() -> int:
         in_slot = (y_rack > 0.010) & (y_rack < 0.034)
         ok = (
             finite
+            & ~reset
             & in_slot
             & (lean < args_cli.max_lean_deg)
             & (d[:, 0].abs() < args_cli.max_drift_m)
@@ -154,6 +163,7 @@ def main() -> int:
             "board_mass_kg": float(obj.data.default_mass.torch[0].sum()) if hasattr(obj.data, "default_mass") else None,
             "slot_in_rack": list(BOARD_SLOT_IN_RACK),
             "finite_worlds": int(finite.sum()),
+            "reset_worlds": int(reset.sum()),
             "in_slot_worlds": int(in_slot.sum()),
             "drift_x_m_max": float(d[:, 0].abs().max()),
             "drift_y_m_max": float(d[:, 1].abs().max()),

@@ -39,6 +39,7 @@ from isaaclab.managers import TerminationTermCfg as DoneTerm
 from isaaclab.sim.schemas import RigidBodyPropertiesCfg
 from isaaclab.utils.configclass import configclass
 
+from isaaclab_tasks.contrib.trossen_lbm import oxo
 from isaaclab_tasks.contrib.trossen_mug_lift import standard_rewards as std
 from isaaclab_tasks.contrib.trossen_mug_lift.trossen_mug_lift_env_cfg import (
     _SPAWN_Y,
@@ -310,14 +311,10 @@ class TrossenPlatePickEnvCfg_PLAY(TrossenPlatePickEnvCfg):
 
 
 # ---------------------------------------------------------------------------- cutting board (Marco, 2026-11-16)
-# The cutting board replaces the dish: a plastic slab standing in the rack's center slot on its long edge, the
-# long side along the rack's long axis (X), which is the direction the rack's wire loops and slots run.
-# Length along X, thickness along Y, height along Z [m]: the rig's board.
-BOARD_SIZE = (0.377, 0.010, 0.264)
-# Uniform density of the board's plastic (HDPE) [kg/m^3]; mass follows from the box.
-BOARD_DENSITY = 950.0
-# Friction of the board's own pairs: the plate's TRI coefficient, until the board's is known.
-BOARD_FRICTION = 0.3
+# The shared TRI OXO mesh stands on its long edge in the centre slot.
+# Keep BoardPick's centred frame so the pinch, tilt and clearance tests stay local.
+BOARD_SIZE = (oxo.LENGTH, oxo.THICKNESS, oxo.WIDTH)
+BOARD_FRICTION = oxo.FRICTION
 # Center slot of the rack mesh: the gap between the wire loops at rack-frame y = 0.010 and 0.034, its center
 # along X on the loops' span (rack-frame x = -0.19 .. +0.165).
 BOARD_SLOT_IN_RACK = (-0.0125, 0.022)
@@ -365,7 +362,7 @@ BOARD_PULL_RISE = BOARD_EXTRACTED_RISE + BOARD_GOAL_CLEARANCE
 # on the rack's rim. The goal is where the board's pinch point (BOARD_PINCH_POINT) ends, not its centre: the board
 # pivots in the pinch, so its centre swings with its tilt while the pinch point is where the arm put it.
 BOARD_GOAL = (0.262, 0.157, 0.41)
-_BOARD_SHAPES = "{ENV_REGEX_NS}/Object/geometry/.*"
+_BOARD_SHAPES = "{ENV_REGEX_NS}/Object/collisions_.*/.*"
 # The board's pre-grasp at the default placement, validated 2026-11-16 (probe_generate_bank with the firmware action
 # term re-planned from the teleported pose, 3 of 3 passes): TCP 2 cm above the top edge and 4 cm toward the arm from
 # the board's centre, approach 45 degrees toward -Y in the board's plane, closing across its thickness; hover 3 cm
@@ -409,26 +406,12 @@ class BoardRackSceneCfg(PlateRackSceneCfg):
 
     def __post_init__(self):
         super().__post_init__()
-        self.object = RigidObjectCfg(
-            prim_path="{ENV_REGEX_NS}/Object",
-            # rot is (x, y, z, w): the rack's yaw; in the rack frame the box's length runs along the slot, its
-            # thickness across it, its height up.
-            init_state=RigidObjectCfg.InitialStateCfg(pos=list(BOARD_SPAWN), rot=list(BOARD_RACK_ROT)),
-            spawn=sim_utils.CuboidCfg(
-                size=BOARD_SIZE,
-                activate_contact_sensors=True,
-                # the plate's (the mug's) contact settings: rigid collider plus the authored response time and
-                # torsional friction rows
-                collision_props=[sim_utils.schemas.UsdPhysicsCollisionCfg(), self.object.spawn.collision_props[2]],
-                mass_props=sim_utils.MassPropertiesCfg(density=BOARD_DENSITY),
-                rigid_props=self.object.spawn.rigid_props,
-                physics_material=sim_utils.RigidBodyMaterialCfg(
-                    static_friction=BOARD_FRICTION, dynamic_friction=BOARD_FRICTION, restitution=0.0
-                ),
-                visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=(0.92, 0.92, 0.88)),
-            ),
-        )
-        # The primitive's collider sits at Object/geometry/mesh, not at the authored collisions_* pieces.
+        # Keep the plate's contact solver settings and use the OXO's authored
+        # mass, inertia, convex hull and material. The USD aligns it with the slot.
+        self.object.init_state = RigidObjectCfg.InitialStateCfg(pos=list(BOARD_SPAWN), rot=list(BOARD_RACK_ROT))
+        self.object.spawn.usd_path = oxo.UPRIGHT_USD
+        mat = self.object.spawn.physics_material
+        mat.static_friction = mat.dynamic_friction = BOARD_FRICTION
         for sensor in (self.pad_object_contact, self.pad_left_contact, self.pad_right_contact, self.arm_body_contact):
             sensor.filter_shape_prim_expr = [_BOARD_SHAPES]
 
@@ -462,6 +445,22 @@ BOARD_GRIP_OPEN_AT = float(os.environ.get("S2R_BOARD_GRIP_OPEN_AT", "1.5"))
 # of the mean of the two gripper actions under the runner's exploration noise.
 BOARD_GRIP_CLOSE_AT = float(os.environ.get("S2R_BOARD_GRIP_CLOSE_AT", "0.23"))
 BOARD_HELD_STARTS_PATH = os.path.join(os.path.dirname(__file__), "data", "board_held_starts.json")
+
+
+def board_held_starts():
+    """Rebase the existing slab recordings to the OXO without touching the originals."""
+    with open(BOARD_HELD_STARTS_PATH) as f:
+        starts = json.load(f)
+    for state in starts:
+        # Keep the bottom edge on the wires and each pad at its recorded compression.
+        state["object_pose"][2] += (BOARD_SIZE[2] - 0.264) / 2
+        for side in ("left", "right"):
+            joint = f"follower_left_{side}_carriage_joint"
+            if state["pose"][joint] < 0.010:
+                state["pose"][joint] += (BOARD_SIZE[1] - 0.010) / 2
+    return starts
+
+
 _ARM_JOINTS = SceneEntityCfg("robot", joint_names="follower_left_joint_[0-5]")
 
 
@@ -622,8 +621,7 @@ class TrossenBoardPickEnvCfg(TrossenPlatePickEnvCfg):
         # demonstration states, Nair et al. 2018): the board held at the goal, back along the carry, down the pull to
         # the clamp on the seated board, and the open fingers around it; every phase is practised from the first
         # iteration. Defined last, so the event runs after every other reset event.
-        with open(BOARD_HELD_STARTS_PATH) as f:
-            held = json.load(f)
+        held = board_held_starts()
         if slow:
             # Recorded levels 0 and 1 already put the pinch point inside the 5 cm goal.
             held = [state for state in held if state["level"] >= 2]
@@ -682,10 +680,10 @@ class TrossenBoardPickEnvCfg(TrossenPlatePickEnvCfg):
         self.actions.gripper_action.binary_latch_close = BOARD_GRIP_CLOSE_AT
         # side view across the rack: the arm's reach, the board in its slot, the rack on the table
         apply_dev_video_camera(self, eye=(0.75, 0.3, 0.45), lookat=(-0.05, 0.25, 0.2))
-        # The board's and the rack's unknowns, per env at startup: board plastic density and surface, rack mass
+        # The board's and the rack's unknowns, per env at startup: OXO mass and surface, rack mass
         # and the feet's grip on the table.
         for name, asset, mass_scale, friction in (
-            ("board", "object", (1 / 1.2, 1.2), (0.2, 0.45)),
+            ("board", "object", (1 / 1.2, 1.2), (BOARD_FRICTION / 1.5, BOARD_FRICTION * 1.5)),
             ("rack", "rack", (1 / 1.33, 1.33), (0.5, 1.0)),
         ):
             setattr(

@@ -6,12 +6,13 @@ import torch
 from isaaclab.managers import ObservationTermCfg, RewardTermCfg
 from isaaclab.utils.configclass import configclass
 
+from . import oxo
 from .common import TABLE, EpisodeTerm, axis, item, local, norm, pose, safe, sensor, speed, touching
 from .table import BIN_HEIGHT, BIN_Z, QUARTER_TURN, TableEnvCfg, bin_stands, finger_axis, in_bin, pads
 
 CENTRE = (-0.02, -0.14)
 BOARD_Z = TABLE + BIN_HEIGHT + 0.002
-BOARD_HALF = 0.1325
+BOARD_HALF = oxo.WIDTH / 2
 TARGET_Y = CENTRE[1] - 0.180
 FRUIT = (("apple1", "apple", -0.071), ("kiwi", "kiwi", 0.0), ("apple2", "apple", 0.071))
 
@@ -107,7 +108,7 @@ class TransferReward(EpisodeTerm):
         angular = env.scene[name].data.root_ang_vel_w.torch - env.scene["object"].data.root_ang_vel_w.torch
         on_deck = (
             (rel[:, 0].abs() < BOARD_HALF + 0.01)
-            & (rel[:, 1].abs() <= 0.188)
+            & (rel[:, 1].abs() <= oxo.LENGTH / 2)
             & (rel[:, 2] > 0.02)
             & (rel[:, 2] < 0.055)
         )
@@ -229,7 +230,7 @@ class FruitTransferEnvCfg(TableEnvCfg):
         for name, mesh, dx in FRUIT:
             # Long axes across the direction of travel put all three on their sides.
             radius, rot = REST[mesh]
-            z = BOARD_Z + 0.01275 + radius + 0.0004
+            z = BOARD_Z + oxo.THICKNESS + radius + 0.0004
             pos = (CENTRE[0] + dx, CENTRE[1] - 0.012, z)
             prim = "Fruit" + name.title()
             setattr(self.scene, name, item(template, prim, mesh, pos, rot))

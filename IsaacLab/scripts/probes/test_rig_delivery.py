@@ -358,9 +358,10 @@ class DeliveryTest(unittest.TestCase):
         env = self.env
         robot = env.scene["robot"]
         robot.find_bodies = lambda name: ([int(name.endswith("right"))], [])
-        centers = torch.tensor([[[0.0, 0.005, 0.102], [0.0, -0.005, 0.102]]]).repeat(4, 1, 1)
+        half = BOARD_SIZE[1] / 2
+        centers = torch.tensor([[[0.0, half, 0.102], [0.0, -half, 0.102]]]).repeat(4, 1, 1)
         centers[1, :, 2] = 0.126
-        centers[2, 1, 1] = 0.005
+        centers[2, 1, 1] = half
         orientations = torch.tensor([0.0, 0.0, 0.0, 1.0]).repeat(4, 2, 1)
         orientations[3] = torch.tensor([0.1, 0.0, 0.0, 0.994987])
         offsets = torch.tensor([[0.06105, -0.02297, -0.0014], [0.06105, 0.02297, -0.0014]])

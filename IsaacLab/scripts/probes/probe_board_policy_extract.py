@@ -143,10 +143,10 @@ def main() -> int:
     from isaaclab_tasks.contrib.trossen_plate_rack.trossen_plate_rack_env_cfg import (
         BOARD_EXTRACTED_RISE,
         BOARD_GOAL,
-        BOARD_HELD_STARTS_PATH,
         BOARD_PINCH_POINT,
         BOARD_SIZE,
         BOARD_SPAWN,
+        board_held_starts,
     )
     from isaaclab_tasks.utils.hydra import resolve_task_config
     from isaaclab_tasks.utils.physics_presets import apply_solver_choice
@@ -173,8 +173,7 @@ def main() -> int:
         if getattr(env_cfg.events, "reset_held_start", None) is not None:
             env_cfg.events.reset_held_start.params["fraction"] = 0.0
             if args_cli.held_level is not None:
-                with open(BOARD_HELD_STARTS_PATH) as f:
-                    level = [st for st in json.load(f) if st["level"] in args_cli.held_level]
+                level = [st for st in board_held_starts() if st["level"] in args_cli.held_level]
                 env_cfg.events.reset_held_start.params["fraction"] = 1.0
                 env_cfg.events.reset_held_start.params["trajectory"] = level
         place = env_cfg.events.reset_rack_placement.params

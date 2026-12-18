@@ -15,11 +15,20 @@ from isaaclab.utils.math import quat_apply, quat_apply_inverse
 from ..trossen_mug_lift import mdp
 from ..trossen_mug_slide.trossen_sim2real_cfg import apply_dev_video_camera
 from ..trossen_mug_tree.agents.rsl_rl_ppo_cfg import TrossenMugHangStdPPORunnerCfg
+from . import oxo
 
 ASSETS = Path(__file__).resolve().parent / "assets"
 TABLE = 0.020
 IDENTITY = (0.0, 0.0, 0.0, 1.0)
-FRICTION = {"apple": 0.5, "kiwi": 0.5, "board": 0.15, "blue_bin": 0.3, "red_bin": 0.3, "fork": 0.15, "spoon": 0.15}
+FRICTION = {
+    "apple": 0.5,
+    "kiwi": 0.5,
+    "board": oxo.FRICTION,
+    "blue_bin": 0.3,
+    "red_bin": 0.3,
+    "fork": 0.15,
+    "spoon": 0.15,
+}
 
 
 @configclass

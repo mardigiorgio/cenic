@@ -289,3 +289,39 @@ def test_support_requires_insertion_below_the_short_edge():
     assert access[0] > access[1]
     assert insertion[2] > insertion[0] and insertion[3] == 0
     assert under.tolist() == [False, False, True, False]
+
+
+def test_rack_and_transfer_share_the_oxo_mesh():
+    import numpy as np
+
+    from pxr import Gf, Usd, UsdGeom
+
+    from isaaclab_tasks.contrib.trossen_lbm import oxo
+    from isaaclab_tasks.contrib.trossen_plate_rack import trossen_plate_rack_env_cfg as rack
+
+    scene = rack.BoardRackSceneCfg(num_envs=1, env_spacing=2.5)
+    assert scene.object.spawn.usd_path == oxo.UPRIGHT_USD
+    assert scene.object.spawn.physics_material.dynamic_friction == common.FRICTION["board"]
+    for sensor in (scene.pad_object_contact, scene.pad_left_contact, scene.pad_right_contact, scene.arm_body_contact):
+        assert sensor.filter_shape_prim_expr == ["{ENV_REGEX_NS}/Object/collisions_.*/.*"]
+    stage = Usd.Stage.Open(oxo.UPRIGHT_USD)
+    root = stage.GetDefaultPrim()
+    assert root.GetAttribute("physics:mass").Get() == pytest.approx(oxo.MASS_KG)
+    assert np.allclose(root.GetAttribute("physics:centerOfMass").Get(), 0)
+    mesh = stage.GetPrimAtPath("/Item/collisions_body/mesh")
+    assert any(p.layer.realPath == str(common.ASSETS / "board.usda") for p in mesh.GetPrimStack())
+    points = np.array(mesh.GetAttribute("points").Get())
+    matrix = np.array(UsdGeom.Xformable(mesh).ComputeLocalToWorldTransform(Usd.TimeCode.Default()))
+    vertices = points @ matrix[:3, :3] + matrix[3, :3]
+    np.testing.assert_allclose(vertices, points[:, [1, 2, 0]] - [0, 0.00638, 0], atol=1e-7)
+    np.testing.assert_allclose(np.ptp(vertices, axis=0), rack.BOARD_SIZE, atol=1e-7)
+    np.testing.assert_allclose(vertices.max(0) + vertices.min(0), 0, atol=1e-5)
+    # The same principal moments must rotate with the board.
+    axes = root.GetAttribute("physics:principalAxes").Get()
+    rotation = np.array(Gf.Matrix3f(axes))
+    inertia = np.diag(root.GetAttribute("physics:diagonalInertia").Get())
+    np.testing.assert_allclose(rotation.T @ inertia @ rotation, np.diag([0.00041, 0.00121, 0.00080]), atol=1e-9)
+    held = rack.board_held_starts()
+    assert held[-1]["pose"]["follower_left_left_carriage_joint"] == 0.044
+    assert held[-1]["object_pose"][2] == pytest.approx(rack.BOARD_SPAWN[2] - 0.001, abs=0.0001)
+    assert held[0]["pose"]["follower_left_left_carriage_joint"] == pytest.approx(oxo.THICKNESS / 2, abs=0.00025)

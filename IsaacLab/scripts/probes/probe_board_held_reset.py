@@ -57,13 +57,12 @@ def main() -> int:
     from isaaclab.utils.math import quat_apply
 
     from isaaclab_tasks.contrib.trossen_mug_lift import standard_rewards as std
-    from isaaclab_tasks.contrib.trossen_plate_rack.trossen_plate_rack_env_cfg import BOARD_HELD_STARTS_PATH
+    from isaaclab_tasks.contrib.trossen_plate_rack.trossen_plate_rack_env_cfg import board_held_starts
     from isaaclab_tasks.utils.hydra import resolve_task_config
     from isaaclab_tasks.utils.physics_presets import apply_solver_choice
 
     env_cfg, _ = resolve_task_config(args_cli.task, "rsl_rl_cfg_entry_point")
-    with open(BOARD_HELD_STARTS_PATH) as f:
-        starts = json.load(f)
+    starts = board_held_starts()
     with launch_simulation(env_cfg, args_cli):
         n = args_cli.num_envs
         env_cfg.scene.num_envs = n
