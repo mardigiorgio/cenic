@@ -1,0 +1,209 @@
+# SPDX-License-Identifier: BSD-3-Clause
+"""CPU checks for task geometry, reset isolation and credit. No policy or simulator steps."""
+
+import os
+from types import SimpleNamespace as NS
+
+import gymnasium as gym
+import pytest
+import torch
+
+from isaaclab_tasks.contrib.trossen_lbm import common, fruit, pour, table, utensils
+
+
+class Scene(dict):
+    def __init__(self, n):
+        super().__init__()
+        self.env_origins = torch.zeros(n, 3)
+        self.sensors = {}
+
+    def body(self, name, xyz, q=common.IDENTITY):
+        n = len(self.env_origins)
+        self[name] = NS(
+            data=NS(
+                root_pos_w=NS(torch=torch.tensor(xyz, dtype=torch.float32).repeat(n, 1)),
+                root_quat_w=NS(torch=torch.tensor(q, dtype=torch.float32).repeat(n, 1)),
+                root_lin_vel_w=NS(torch=torch.zeros((n, 3))),
+                root_ang_vel_w=NS(torch=torch.zeros((n, 3))),
+            )
+        )
+
+    def contact(self, name, active=True):
+        f = torch.zeros(len(self.env_origins), 2, 1, 3)
+        if active:
+            f[:, 0, 0, 0], f[:, 1, 0, 0] = 1.0, -1.0
+        self.sensors[name] = NS(data=NS(force_matrix_w=NS(torch=f)))
+
+
+def fixture(n=1):
+    grip = NS(_closed=torch.zeros(n, 1, dtype=torch.bool), raw_actions=torch.ones(n, 1), cfg=NS(binary_latch=0.65))
+    return NS(
+        num_envs=n,
+        device="cpu",
+        step_dt=1 / 30,
+        scene=Scene(n),
+        extras={},
+        reset_terminated=torch.zeros(n, dtype=torch.bool),
+        reset_time_outs=torch.zeros(n, dtype=torch.bool),
+        action_manager=NS(get_term=lambda name: grip),
+    )
+
+
+@pytest.mark.parametrize("name", ["PourHang", "UtensilSort", "FruitTransfer"])
+def test_registered(name):
+    for suffix in ("", "-Play"):
+        spec = gym.spec(f"IsaacContrib-{name}-Trossen{suffix}-v0")
+        assert spec.kwargs["env_cfg_entry_point"].endswith(name + "EnvCfg" + suffix.removeprefix("-"))
+
+
+@pytest.mark.skipif(os.getenv("S2R_RIG_PROFILE") != "slow", reason="source the hardware profile for config checks")
+@pytest.mark.parametrize("task", [pour.PourHangEnvCfg, utensils.UtensilSortEnvCfg, fruit.FruitTransferEnvCfg])
+def test_reset_and_period(monkeypatch, task):
+    monkeypatch.setenv("LBM_SUBSTEPS", "30")
+    cfg = task()
+    assert cfg.sim.dt * cfg.decimation == pytest.approx(1 / 30)
+    assert cfg.decimation == 30 and cfg.curriculum is None
+    assert cfg.actions.gripper_action.binary and cfg.actions.arm_action.cmd_brake
+    assert not cfg.observations.policy.enable_corruption
+    events = {k for k, v in vars(cfg.events).items() if v is not None and v.mode == "reset"}
+    assert events == {"reset_all"}
+    assert cfg.events.reset_all.func is common.mdp.reset_scene_to_default
+    assert {k for k, v in vars(cfg.terminations).items() if v is not None} == {
+        "time_out",
+        "robot_abnormal",
+        "physics_diverged",
+        "command_fault",
+    }
+    monkeypatch.setenv("LBM_SUBSTEPS", "14")
+    with pytest.raises(ValueError, match="multiple of 3"):
+        task()
+
+
+def test_interpolated_rim_crossing():
+    z = pour.RIM
+    before = torch.tensor([[0, 0, z - 0.02], [0.04, 0, z - 0.02], [0.0, 0, z + 0.01], [0.0, 0, z]])
+    after = torch.tensor([[0.04, 0, z + 0.02], [0.04, 0, z + 0.02], [0, 0, z + 0.02], [0, 0, z - 0.01]])
+    assert pour.rim_passage(before, after, True).tolist() == [True, False, False, False]
+    assert pour.rim_passage(before, after, False).tolist() == [False, False, False, True]
+
+
+def test_partial_reset_isolated():
+    env = fixture(2)
+    term = common.EpisodeTerm(None, env)
+    term.peak("best", torch.tensor([1.0, 2.0]))
+    term.consecutive("frames", torch.tensor([True, True]))
+    term.latch("lift", torch.tensor([True, True]))
+    term.reset(torch.tensor([1]))
+    assert term.peak("best", torch.tensor([0.5, 1.0])).tolist() == [0, 1]
+    assert term.state["frames"].tolist() == [1, 0]
+    assert term.state["lift"].tolist() == [True, False]
+
+
+def test_bin_tests_tips_not_just_origins():
+    env = fixture(4)
+    env.scene.body("bin", [0, 0, 0])
+    env.scene.body("utensil", [0.05, 0, 0])
+    # The origin is inside in all cases. An off-centre head, an across-bin
+    # orientation and a tool resting on the lip must each fail.
+    env.scene["utensil"].data.root_pos_w.torch[1, 0] = 0
+    env.scene["utensil"].data.root_quat_w.torch[2] = torch.tensor(table.QUARTER_TURN)
+    env.scene["utensil"].data.root_pos_w.torch[3, 2] = 0.041
+    for mesh in ("fork", "spoon"):
+        inside, _ = table.in_bin(env, "utensil", mesh, "bin")
+        assert inside.tolist() == [True, False, False, False]
+
+
+def test_clamp_requires_both_pads_and_opposed_forces():
+    env = fixture(4)
+    env.scene.contact("grasp")
+    f = env.scene.sensors["grasp"].data.force_matrix_w.torch
+    f[1, 1] *= -1
+    f[2, 0] = 0
+    f[3] = f[3].roll(1, dims=-1)
+    pts = torch.tensor([[[0.02, 0, 0], [-0.02, 0, 0]]]).repeat(4, 1, 1)
+    assert table.clamp(env, "grasp", pts).tolist() == [True, False, False, False]
+
+
+def test_transfer_requires_loaded_exit_entry_and_retention(monkeypatch):
+    env = fixture(4)
+    scene = env.scene
+    scene.body("object", [0, 0, 0.30], [1, 0, 0, 0])
+    scene.body("kiwi", [0, 0, 0.255])
+    scene.body("receiver", [0, 0, common.TABLE])
+    scene.contact("fruit_table", False)
+    scene.contact("pad_fruit", False)
+    scene.contact("fruit_receiver", False)
+    grasp = NS(current=torch.tensor([1.0, 0.0, 1.0, 1.0]))
+    env.reward_manager = NS(get_term_cfg=lambda _: NS(func=grasp))
+    monkeypatch.setattr(pour.hang, "mug_clearance", lambda _: torch.ones(4) * 0.10)
+    monkeypatch.setattr(
+        pour.rig_pick, "pad_positions", lambda _: torch.tensor([[[0.04, 0, 0.08], [0.035, 0, 0.08]]]).repeat(4, 1, 1)
+    )
+    term = pour.PourLift(None, env)
+    term(env)
+    assert torch.equal(term(env), torch.zeros(4))  # no income for holding inverted
+    scene["kiwi"].data.root_pos_w.torch[:, 2] = 0.17
+    scene["kiwi"].data.root_pos_w.torch[2, 0] = 0.09
+    term(env)
+    scene["kiwi"].data.root_pos_w.torch[:, 2] = 0.065
+    scene["kiwi"].data.root_pos_w.torch[2, 0] = 0
+    scene.contact("fruit_receiver")
+    scene.sensors["fruit_receiver"].data.force_matrix_w.torch[3] = 0
+    for _ in range(8):
+        term(env)
+    assert not term.ready.any()
+    term(env)
+    assert term.ready.tolist() == [True, False, False, False]
+    assert term.current.tolist() == [1, 0, 0, 0]
+    scene["kiwi"].data.root_pos_w.torch[0, 0] = 0.12
+    term(env)
+    assert not term.ready.any() and not term.current.any()
+
+
+def test_sort_requires_both_extractions_and_withdrawal(monkeypatch):
+    env = fixture(3)
+    env.scene.body("cup", [0, 0, common.TABLE])
+    monkeypatch.setattr(
+        utensils, "pads", lambda _: torch.tensor([[[0.0, 0.0, 0.40], [0.03, 0.0, 0.40]]]).repeat(3, 1, 1)
+    )
+    term = utensils.SortReward(None, env)
+    for kind, obj, contact in utensils.TOOLS:
+        env.scene.body(obj, [0.05, 0, 0.05])
+        env.scene.body(kind + "_bin", [0, 0, 0.07])
+        env.scene.contact(contact, False)
+        env.scene.contact(kind + "_inside")
+        term.buffer(kind + "_clear", torch.bool).fill_(True)
+    term.state["fork_clear"][1] = False
+    for _ in range(28):
+        term(env)
+    assert not term.sample[:, -1].any()
+    env.action_manager.get_term("gripper_action")._closed[2] = True
+    term(env)
+    assert term.sample[:, -1].tolist() == [1, 0, 0]
+    env.scene["spoon"].data.root_pos_w.torch[:, 0] = 0.3
+    term(env)
+    assert not term.sample[:, -1].any()
+
+
+def test_fruit_requires_rolling_and_rejects_direct_contact(monkeypatch):
+    env = fixture(3)
+    env.scene.body("object", [0, 0, fruit.BOARD_Z], table.QUARTER_TURN)
+    env.scene.body("target", [0, 0, 0.07])
+    env.scene.body("support", [0, 0.2, 0.07])
+    env.scene.contact("board_support")
+    env.scene.contact("direct", False)
+    env.scene.contact("pad_object_contact", False)
+    env.scene.sensors["direct"].data.force_matrix_w.torch[2] = 1
+    monkeypatch.setattr(fruit, "pads", lambda _: torch.tensor([[[0.0, 0.0, 0.40], [0.03, 0.0, 0.40]]]).repeat(3, 1, 1))
+    term = fruit.TransferReward(None, env)
+    for name, mesh, dx in fruit.FRUIT:
+        env.scene.body(name, [dx, 0, 0.07], fruit.REST[mesh][1])
+        env.scene.contact(name + "_bin")
+        term.buffer(name + "_rolled", torch.bool).fill_(True)
+    term.state["kiwi_rolled"][1] = False
+    for _ in range(26):
+        term(env)
+    assert term.sample[:, -1].tolist() == [1, 0, 0]
+    env.scene["apple1"].data.root_pos_w.torch[:, 0] = 0.3
+    term(env)
+    assert not term.sample[:, -1].any()

@@ -4,11 +4,12 @@
 import math
 
 import torch
+from isaaclab_newton.sensors import ContactSensorCfg
 
 from isaaclab.managers import EventTermCfg, ObservationTermCfg, RewardTermCfg, SceneEntityCfg
 from isaaclab.utils.configclass import configclass
 
-from ..trossen_mug_lift import mdp
+from ..trossen_mug_lift import mdp, rig_pick
 from ..trossen_mug_tree import standard_hang as hang
 from ..trossen_mug_tree.assets import TREE_MASS_KG, TRI_TREE_MASS_KG
 from ..trossen_mug_tree.trossen_sim2real_cfg import TrossenMugHangStdEnvCfg
@@ -71,6 +72,13 @@ class PourLift(EpisodeTerm):
         "kiwi_on_table",
         "max_tilt_deg",
         "closest_pour_m",
+        "tilt_110",
+        "pad_pressing_kiwi",
+        "kiwi_to_lip",
+        "over_mouth",
+        "best_drain",
+        "exit_error_m",
+        "pour_travel_m",
     )
 
     def __init__(self, cfg, env):
@@ -90,7 +98,9 @@ class PourLift(EpisodeTerm):
         # the table, poked into the receiver or transferred by throwing the mug.
         inside = (src[:, 2] > 0.015) & (src[:, 2] < RIM) & (norm(src[:, :2]) < 0.023)
         loaded = self.latch("loaded", lifted & inside)
-        spilled = self.latch("spilled", pose(env, "kiwi")[0][:, 2] - env.scene.env_origins[:, 2] < TABLE + 0.035)
+        fruit = pose(env, "kiwi")[0]
+        on_table = touching(env, "fruit_table") | (fruit[:, 2] - env.scene.env_origins[:, 2] < TABLE + 0.018)
+        spilled = self.latch("spilled", on_table)
         tipped = self.latch("tipped", upright < 0.50)
         valid = ~spilled & ~tipped & ~env.reset_terminated
         old_src = self.buffer("src", width=3)
@@ -111,34 +121,72 @@ class PourLift(EpisodeTerm):
         self.ready[:] = caught & valid & seated & standing
         self.current[:] = self.ready * lift
 
-        # Stay above the moving opening. Reward closing the horizontal miss,
-        # gaining rim clearance and rotating the source into a pouring attitude.
-        # Any azimuth and any grip are admissible. No robot pose or clock target.
+        # The fingers can wedge the kiwi into the bottom of the source.
+        # Prefer an upper-wall pinch with room below it. At large angles the
+        # finger should be on the high side so the low side is a clear outlet.
+        pads = rig_pick.pad_positions(env)
+        pinch = pads.mean(dim=1)
+        depth = RIM - pinch[:, 2]
+        shallow = torch.exp(-((depth - 0.017) / 0.016).square())
+        contact = touching(env, "pad_fruit", 0.08)
+        clear = (~contact).float()
+        grip = lift * inside * valid
+        gain = 16 * self.peak("grip", grip * (0.5 + 0.5 * shallow * clear))
+        sq = pose(env, "object")[1]
+        uphill = ((axis(sq, 0)[:, 2] * pinch[:, 0] + axis(sq, 1)[:, 2] * pinch[:, 1]) / 0.035).clamp(-1, 1)
+        outlet = (0.5 + 0.5 * uphill) * (0.45 + 0.55 * clear)
+
+        # Use the live receiver and the projected exit, without a prescribed
+        # wrist orientation, target pose, or motion schedule. A first passage
+        # earns partial credit even before the first catch has been seen.
         delta = lip - mouth
-        lateral = norm(delta[:, :2] + 0.03 * up[:, :2])
+        lateral = norm(delta[:, :2] + 0.035 * up[:, :2])
         gap = delta[:, 2]
-        height = (0.075 - gap).clamp_min(0) + (gap - 0.145).clamp_min(0)
+        height = (0.065 - gap).clamp_min(0) + (gap - 0.14).clamp_min(0)
         miss = torch.hypot(lateral, height)
         closeness = torch.exp(-miss / 0.18)
         precise = torch.exp(-miss / 0.045)
-        rotation = (tilt / 1.92).clamp_max(1.0)
+        rotation = (tilt / math.radians(125)).clamp_max(1.0)
+        invert = ((tilt - math.radians(75)) / math.radians(50)).clamp(0, 1)
         carrying = lifted & inside & ~exited & valid
         high = self.latch("high", carrying & (gap > 0.045) & (lateral < 0.065))
         tilted = self.latch("tilted", carrying & (tilt > math.radians(70)))
-        score = 36 * closeness + 18 * precise + 46 * rotation * (0.25 + 0.75 * closeness)
-        credit = lift * (10 + score) * valid * inside
-        # The transferred kiwi replaces the need to support the payload. Keep the
-        # approach credit until the fate of an airborne fruit is known.
-        last = self.buffer("carry")
-        flight = exited & ~caught & valid & (pose(env, "kiwi")[0][:, 2] > receiver[:, 2])
-        credit = torch.where(flight, last, credit)
-        credit = torch.where(caught & valid, 110.0, credit)
-        gain = credit - last
-        last.copy_(credit)
-        progress = self.peak("raise", lift)
-        gain += 5.0 * progress + 0.35 * self.peak("align", score * carrying)
-        gain += 20.0 * self.peak("pass", entered.float()) + 25.0 * self.peak("settle", (count / 9).clamp_max(1))
-        gain += 85.0 * self.peak("catch", caught.float())
+        steep = self.latch("steep", carrying & (tilt > math.radians(110)))
+        pinned = self.latch("pinned", carrying & contact)
+        aim = 0.30 + 0.70 * closeness
+        score = 28 * closeness + 8 * precise + aim * (44 * rotation + 44 * invert + 30 * outlet * rotation)
+        gain += self.peak("aim", score * carrying)
+
+        # Score actual fruit travel out of the cup. There is no credit for a
+        # second swing back to a previous maximum. Charge excess lip travel
+        # up to a finite budget so recovery remains worthwhile.
+        pouring = carrying | (out & valid)
+        through = ((src[:, 2] - 0.050) / (RIM - 0.050)).clamp(0, 1)
+        drain = through * pouring * (tilt > 1.1)
+        self.peak("drain", drain)
+        gain += 42 * self.peak("outward", drain * aim)
+        gain += 24 * self.peak("exit", (out & valid) * closeness)
+        prev = self.buffer("lip", width=3)
+        moving = self.buffer("moving", torch.bool)
+        step = norm(lip - prev)
+        closer = norm(prev - mouth) - norm(lip - mouth)
+        excess = (step - closer).clamp_min(0) * moving * carrying
+        self.buffer("travel").add_(step * moving * carrying)
+        gain -= 6 * self.peak("detour", self.buffer("excess").add_(excess).clamp_max(3))
+        moving.copy_(carrying)
+        prev.copy_(lip)
+
+        # Keep most of the discovery credit for a miss. Otherwise giving up
+        # a well-aligned hover to try a pour costs more than the first exit.
+        falling = exited & valid & (dst[:, 2] >= RIM - 0.015) & (dst[:, 2] < RIM + 0.20)
+        error = torch.hypot(norm(dst[:, :2]), (dst[:, 2] - RIM).clamp_min(0) * 0.6)
+        over = self.latch("over", falling & (norm(dst[:, :2]) < 0.024))
+        self.peak("near", (0.50 - error).clamp_min(0) * falling)
+        gain += 55 * self.peak("alignment", torch.exp(-error / 0.055) * falling)
+        gain += 44 * self.peak("pass", entered.float()) + 42 * self.peak("settle", (count / 9).clamp_max(1))
+        gain += 100 * self.peak("catch", caught.float())
+        gain -= 20 * self.peak("lost", loaded * (~valid).float())
+        gain -= 16 * self.peak("drop", (loaded & ~exited & (lift < 0.1) & ~held).float())
         self.peak("tilt", tilt * carrying)
         self.peak("close", (0.5 - miss).clamp_min(0) * carrying)
         self.record(
@@ -153,6 +201,13 @@ class PourLift(EpisodeTerm):
             spilled,
             self.best["tilt"].rad2deg(),
             0.5 - self.best["close"],
+            steep,
+            pinned,
+            self.best["drain"] >= 0.6,
+            over,
+            self.best["drain"],
+            0.5 - self.best["near"],
+            self.buffer("travel"),
         )
         return safe(gain) / env.step_dt
 
@@ -183,6 +238,10 @@ class PourHangEnvCfg(TrossenMugHangStdEnvCfg):
         sx, sy, sz = self.scene.object.init_state.pos
         self.scene.kiwi = item(self.scene.object, "Kiwi", "kiwi", (sx, sy, sz + 0.050), (0.0, 0.0, 2**-0.5, 2**-0.5))
         self.scene.fruit_receiver = sensor("Kiwi", "Receiver")
+        self.scene.pad_fruit = sensor("Robot/follower_left_gripper_.*", "Kiwi")
+        self.scene.fruit_table = ContactSensorCfg(
+            prim_path="{ENV_REGEX_NS}/Kiwi", filter_shape_prim_expr=["{ENV_REGEX_NS}/TableGuard.*"]
+        )
         # The rig tree USD has unit mass. Always scale from it to the TRI mass.
         ratio = TRI_TREE_MASS_KG / TREE_MASS_KG
         self.events.tree_mass = EventTermCfg(
