@@ -1,0 +1,201 @@
+# SPDX-License-Identifier: BSD-3-Clause
+"""Tip a free OXO board and roll two apples and a kiwi into a free Amuse bin."""
+
+import torch
+
+from isaaclab.managers import ObservationTermCfg, RewardTermCfg
+from isaaclab.utils.configclass import configclass
+
+from .common import TABLE, EpisodeTerm, axis, item, local, norm, pose, safe, sensor, speed, touching
+from .table import BIN_HEIGHT, BIN_Z, QUARTER_TURN, TableEnvCfg, bin_stands, in_bin, pads
+
+CENTRE = (-0.02, -0.04)
+BOARD_Z = TABLE + BIN_HEIGHT + 0.002
+BOARD_HALF = 0.1325
+TARGET_Y = CENTRE[1] - 0.180
+FRUIT = (("apple1", "apple", -0.071), ("kiwi", "kiwi", 0.0), ("apple2", "apple", 0.071))
+
+
+# Resting orientations from passive settling, with each stem along the long
+# edge of the board. The offsets are the extents of the rotated collision hulls.
+REST = {
+    "apple": (0.034067, (0.14941165, 0.51213314, 0.23688470, 0.81196148)),
+    "kiwi": (0.025148, (-0.09579008, 0.65716585, -0.10783743, 0.73981646)),
+}
+
+
+def fruit_obs(env):
+    board, q = pose(env, "object")
+    target, bq = pose(env, "target")
+    support, sq = pose(env, "support")
+    finger = pads(env).mean(dim=1)
+    features = [
+        axis(q, 0),
+        axis(q),
+        local(env, "object", finger),
+        target - board,
+        axis(bq, 0),
+        axis(bq),
+        support - board,
+        axis(sq),
+        env.scene["object"].data.root_ang_vel_w.torch * 0.1,
+    ]
+    for name, _, _ in FRUIT:
+        fruit, fq = pose(env, name)
+        data = env.scene[name].data
+        features.extend(
+            (
+                local(env, "object", fruit),
+                fruit - target,
+                axis(fq),
+                data.root_lin_vel_w.torch,
+                data.root_ang_vel_w.torch * 0.05,
+            )
+        )
+    return safe(torch.cat(features, dim=1)).clamp(-1, 1)
+
+
+class TransferReward(EpisodeTerm):
+    """Only the board may be manipulated. Each fruit has to leave it and settle inside."""
+
+    names = (
+        "board_touch",
+        "board_lift",
+        "board_tilt",
+        "max_tilt_deg",
+        "direct_touch",
+        "bin_tipped",
+        "apple1_rolled",
+        "kiwi_rolled",
+        "apple2_rolled",
+        "apple1_in",
+        "kiwi_in",
+        "apple2_in",
+        "one_in",
+        "two_in",
+        "three_in",
+        "board_free",
+        "success_rate",
+    )
+
+    def score(self, env, name, mesh, tilted, spin_axis, valid):
+        point, _ = pose(env, name)
+        rel = local(env, "object", point)
+        inside, _ = in_bin(env, name, mesh, "target")
+        # Rolling along the short side toward the receiver spins about the long
+        # side. Integrate relative spin only near the deck, ignoring free flight.
+        angular = env.scene[name].data.root_ang_vel_w.torch - env.scene["object"].data.root_ang_vel_w.torch
+        on_deck = (rel[:, 0].abs() < BOARD_HALF + 0.01) & (rel[:, 2] > 0.02) & (rel[:, 2] < 0.055)
+        turn = self.buffer(name + "_turn")
+        turn += (angular * spin_axis).sum(dim=1).clamp(-30, 30) * env.step_dt * on_deck * tilted
+        toward = ((-rel[:, 0] - 0.012) / (BOARD_HALF - 0.012)).clamp(0, 1)
+        roll = (turn / 0.6).clamp(0, 1)
+        rolling = tilted & valid & on_deck
+        rolled = self.latch(name + "_rolled", rolling & (turn > 0.18) & (toward > 0.35))
+        settled = inside & rolled & touching(env, name + "_bin") & valid & (speed(env, name) < 0.05)
+        count = self.consecutive(name + "_count", settled)
+        held = count >= 12
+        gain = self.peak(name + "_progress", rolling * (14 * toward + 7 * roll))
+        gain += 24 * self.peak(name + "_enter", (rolled & valid & inside).float())
+        gain += 32 * self.peak(name + "_stay", (count / 12).clamp_max(1))
+        return gain, rolled, held
+
+    def __call__(self, env):
+        board, q = pose(env, "object")
+        target, bq = pose(env, "target")
+        points = pads(env)
+        pad = points.mean(dim=1)
+        here = local(env, "object", pad)
+        # Distance to the accessible underside of the raised edge. Reaching the
+        # top surface or a side edge gives no lift or transfer credit.
+        offset = torch.stack(
+            (here[:, 0] - BOARD_HALF + 0.016, (here[:, 1].abs() - 0.06).clamp_min(0), here[:, 2] + 0.014), dim=-1
+        )
+        reach = norm(offset)
+        under = (here[:, 2] <= 0.002) & (here[:, 0] > BOARD_HALF - 0.075)
+        touched = touching(env, "pad_object_contact")
+        manipulation = self.latch("touch", touched & under)
+        direct = self.latch("hit", touching(env, "direct"))
+        tipped = self.latch("tip", axis(bq)[:, 2] < 0.80)
+        valid = ~direct & ~tipped & ~env.reset_terminated
+        slope = axis(q, 0)[:, 2]
+        rise = board[:, 2] + BOARD_HALF * slope - env.scene.env_origins[:, 2] - BOARD_Z
+        lift = (rise / 0.07).clamp(0, 1)
+        controlled = manipulation & touched & valid & (axis(q)[:, 2] > 0.7)
+        lifted = self.latch("lifted", controlled & (rise > 0.015))
+        tilted = self.latch("tilted", lifted & valid & (slope > 0.055))
+        gain = self.peak("approach", 24 * torch.exp(-reach / 0.24) + 24 * torch.exp(-reach / 0.045))
+        gain += self.peak("below", (under & valid) * 12 * torch.exp(-reach / 0.07))
+        gain += 12 * self.peak("contact", (valid & manipulation).float())
+        gain += 26 * self.peak("raise", controlled * lift)
+        gain += 26 * self.peak("pitch", controlled * (slope / 0.28).clamp(0, 1))
+        self.peak("angle", torch.asin(slope.clamp(0, 1)).rad2deg() * controlled)
+        gain -= 18 * self.peak("penalty", direct.float() + tipped.float())
+
+        rolls, seated = [], []
+        spin_axis = -axis(q, 1)
+        for name, mesh, _ in FRUIT:
+            reward, rolled, held = self.score(env, name, mesh, tilted, spin_axis, valid)
+            rolls.append(rolled)
+            seated.append(held)
+            gain += reward
+        total = torch.stack(seated, dim=-1).sum(dim=1)
+        free = ~touched & (reach > 0.07)
+        stable = (
+            bin_stands(env, "target")
+            & bin_stands(env, "support")
+            & (speed(env, "object") < 0.04)
+            & (axis(q)[:, 2] > 0.97)
+            & touching(env, "board_support")
+        )
+        done = self.consecutive("done", (total == 3) & stable & free & valid) >= 15
+        gain += 14 * self.peak("withdraw", (total == 3) * (reach / 0.1).clamp_max(1))
+        gain += 100 * self.peak("finish", done.float())
+        self.record(
+            manipulation,
+            lifted,
+            tilted,
+            self.best["angle"],
+            direct,
+            tipped,
+            *rolls,
+            *seated,
+            total >= 1,
+            total >= 2,
+            total == 3,
+            free,
+            done,
+        )
+        return safe(gain) / env.step_dt + 15 * done
+
+
+@configclass
+class FruitTransferEnvCfg(TableEnvCfg):
+    def __post_init__(self):
+        super().__post_init__()
+        self.configure(20.0, eye=(0.57, -0.39, 0.50), lookat=(-0.02, -0.06, 0.14))
+        template = self.scene.object
+        self.scene.object = item(template, "Object", "board", (*CENTRE, BOARD_Z), QUARTER_TURN)
+        # Both bins are upright and movable. The board overlaps the receiving
+        # bin's near rim by 31 mm. The arm can get under the opposite edge.
+        self.scene.target = item(template, "Target", "blue_bin", (CENTRE[0], TARGET_Y, BIN_Z))
+        self.scene.support = item(template, "Support", "red_bin", (CENTRE[0], CENTRE[1] - 0.01, BIN_Z))
+        self.scene.board_support = sensor("Object", "Support")
+        self.scene.direct = sensor("Robot/follower_left_.*", "Fruit.*")
+        for name, mesh, dx in FRUIT:
+            # Long axes across the direction of travel put all three on their sides.
+            radius, rot = REST[mesh]
+            z = BOARD_Z + 0.01275 + radius + 0.0004
+            pos = (CENTRE[0] + dx, CENTRE[1] - 0.012, z)
+            prim = "Fruit" + name.title()
+            setattr(self.scene, name, item(template, prim, mesh, pos, rot))
+            setattr(self.scene, name + "_bin", sensor(prim, "Target"))
+        self.observations.policy.fruit = ObservationTermCfg(func=fruit_obs)
+        self.rewards.task = RewardTermCfg(func=TransferReward, weight=1.0)
+
+
+@configclass
+class FruitTransferEnvCfgPlay(FruitTransferEnvCfg):
+    def __post_init__(self):
+        super().__post_init__()
+        self.scene.num_envs = 32

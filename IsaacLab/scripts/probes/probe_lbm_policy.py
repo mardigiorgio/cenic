@@ -1,0 +1,223 @@
+# SPDX-License-Identifier: BSD-3-Clause
+"""Evaluate one complete episode per world on the Trossen LBM tasks.
+
+The only control sources are the frozen PPO actor and (for a passive scene check)
+the rig's default home position. A physics refinement preserves the command period,
+controller, delay in seconds, materials, solver and initial placement.
+"""
+
+import argparse
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+from isaaclab.app import add_launcher_args, launch_simulation
+
+parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+parser.add_argument("--task", required=True)
+parser.add_argument("--solver", default="icf")
+parser.add_argument("--num_envs", type=int, default=128)
+parser.add_argument("--seed", type=int, default=42)
+parser.add_argument("--substeps", type=int, help="Override physics resolution after checking the saved controller")
+parser.add_argument("--trace", type=Path, help="Save scene poses and actions in compressed NumPy format")
+parser.add_argument("--trace_worlds", type=int, default=8)
+parser.add_argument("--sample", action="store_true", help="Sample the saved PPO distribution for diagnostics")
+parser.add_argument("--output", type=Path, required=True)
+parser.add_argument("--seconds", type=float, help="Short diagnostic horizon, never reported as a full success")
+source = parser.add_mutually_exclusive_group(required=True)
+source.add_argument("--checkpoint", type=Path)
+source.add_argument("--settle", action="store_true", help="No training, hold the arm at home to inspect the fixture")
+add_launcher_args(parser)
+parser.set_defaults(visualizer=[])
+import isaaclab_tasks  # noqa: E402,F401
+from isaaclab_tasks.utils import setup_preset_cli  # noqa: E402
+
+args, hydra_args = setup_preset_cli(parser)
+if args.sample and not args.checkpoint:
+    parser.error("--sample requires --checkpoint")
+if args.sample:
+    os.environ["S2R_MEAN_ACTION_ENVS"] = "0"
+sys.argv = [sys.argv[0]] + hydra_args
+
+
+def main():
+    import gymnasium as gym
+    import numpy as np
+    import torch
+    from rig_motion_audit import MotionAudit
+    from rsl_rl.runners import OnPolicyRunner
+
+    from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper, filter_unsupported_rsl_rl_kwargs
+
+    from isaaclab_tasks.utils.hydra import resolve_task_config
+    from isaaclab_tasks.utils.physics_presets import apply_solver_choice
+    from isaaclab_tasks.utils.rig_motion import check_training_motion, motion_contract
+
+    if args.checkpoint:
+        profile = json.loads(args.checkpoint.with_name("rig_motion.json").read_text())
+        task = json.loads(args.checkpoint.with_name("run.json").read_text())["task"]
+        if task != args.task:
+            raise ValueError(f"Checkpoint task {task} does not match {args.task}")
+        os.environ["LBM_SUBSTEPS"] = str(profile["decimation"])
+    cfg, train = resolve_task_config(args.task, "rsl_rl_cfg_entry_point")
+    cfg.scene.num_envs = args.num_envs
+    cfg.seed = args.seed
+    if args.checkpoint:
+        check_training_motion(cfg, args.checkpoint)
+    if args.substeps is not None:
+        if args.substeps < 3 or args.substeps % 3:
+            parser.error("--substeps must be a positive multiple of three")
+        cfg.sim.dt = 1 / (30 * args.substeps)
+        cfg.sim.render_interval = cfg.decimation = args.substeps
+    motion = motion_contract(cfg)
+    with launch_simulation(cfg, args):
+        apply_solver_choice(cfg, args.solver)
+        env = gym.make(args.task, cfg=cfg)
+        try:
+            u = env.unwrapped
+            dev = u.device
+            vec = RslRlVecEnvWrapper(env)
+            if args.checkpoint:
+                runner = OnPolicyRunner(
+                    vec, filter_unsupported_rsl_rl_kwargs(train.to_dict()), log_dir=None, device=dev
+                )
+                runner.load(str(args.checkpoint), load_cfg={"actor": True})
+                policy = runner.get_inference_policy(device=dev)
+            else:
+                idle = torch.zeros(args.num_envs, u.action_manager.total_action_dim, device=dev)
+
+                def policy(obs):
+                    return idle
+            n = args.num_envs
+            steps = u.max_episode_length
+            if args.seconds:
+                steps = min(steps, max(1, round(args.seconds / u.step_dt)))
+            full = steps == u.max_episode_length
+            obs = vec.get_observations()
+            audit = MotionAudit(u)
+            alive = torch.ones(n, dtype=torch.bool, device=dev)
+            is_pour = "PourHang" in args.task
+            term = u.reward_manager.get_term_cfg("lifted" if is_pour else "task").func
+            samples = torch.zeros_like(term.sample[:, 1:])
+            success = torch.zeros_like(alive)
+            faults = torch.zeros_like(alive)
+            joint_ids = u.action_manager.get_term("arm_action")._joint_ids
+            start = {k: obj.data.root_pos_w.torch.clone() for k, obj in u.scene.rigid_objects.items()}
+            displacements = {k: torch.zeros(n, device=dev) for k in start}
+            trace = {}
+
+            def capture(key, values):
+                trace.setdefault(key, []).append(values[: args.trace_worlds].detach().clone())
+
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            with torch.inference_mode():
+                for _ in range(steps):
+                    act = policy(obs, stochastic_output=True) if args.sample else policy(obs)
+                    if args.trace:
+                        for k, obj in u.scene.rigid_objects.items():
+                            capture(
+                                k,
+                                torch.cat(
+                                    (
+                                        obj.data.root_pos_w.torch - u.scene.env_origins,
+                                        obj.data.root_quat_w.torch,
+                                        obj.data.root_lin_vel_w.torch,
+                                        obj.data.root_ang_vel_w.torch,
+                                    ),
+                                    dim=1,
+                                ),
+                            )
+                        capture("q", u.scene["robot"].data.joint_pos.torch)
+                        capture("actions", act)
+                        capture("alive", alive)
+                        capture("counters", term.sample[:, 1:])
+                        capture("grip", u.action_manager.get_term("gripper_action")._closed)
+                        capture("arm", u.scene["robot"].data.joint_pos.torch[:, joint_ids])
+                        fingers = u.scene["robot"]
+                        if not trace.get("pads"):
+                            ids = [
+                                fingers.find_bodies(f"follower_left_gripper_{side}")[0][0] for side in ("left", "right")
+                            ]
+                        capture(
+                            "pads",
+                            torch.cat(
+                                (
+                                    fingers.data.body_pos_w.torch[:, ids] - u.scene.env_origins[:, None],
+                                    fingers.data.body_quat_w.torch[:, ids],
+                                ),
+                                dim=-1,
+                            ),
+                        )
+                    obs, _, done, _ = vec.step(act)
+                    audit.observe(alive)
+                    done = done.bool()
+                    faults |= alive & u.reset_terminated
+                    live = alive & ~done
+                    readings = torch.where(done[:, None], term.finished[:, 1:], term.sample[:, 1:])
+                    samples[alive] = readings[alive]
+                    if is_pour:
+                        hang = u.reward_manager.get_term_cfg("hung").func
+                        achieved = torch.where(done, hang.finished[:, 4], hang._stable)
+                    else:
+                        achieved = readings[:, term.names.index("success_rate")] > 0.5
+                    success[alive] = achieved[alive]
+                    for k, obj in u.scene.rigid_objects.items():
+                        distance = torch.linalg.vector_norm(obj.data.root_pos_w.torch - start[k], dim=1)
+                        displacements[k] = torch.maximum(displacements[k], torch.where(live, distance, 0.0))
+                    alive &= ~done
+            torch.cuda.synchronize()
+            seconds = time.perf_counter() - t0
+            metrics = dict(zip(term.names, samples.float().mean(dim=0).tolist(), strict=True))
+            # A failed motion audit still needs its trace for diagnosis. Preserve
+            # the failure exit after saving the data and flag the entire batch.
+            violation = None
+            try:
+                motion_result = dict(passed=True, **audit.report())
+            except RuntimeError as err:
+                violation = err
+                motion_result = {"passed": False, "error": str(err)}
+            report = {
+                "task": args.task,
+                "checkpoint": str(args.checkpoint) if args.checkpoint else None,
+                "seed": args.seed,
+                "worlds": n,
+                "solver": args.solver,
+                "motion": motion,
+                "sampled": args.sample,
+                "steps": steps,
+                "full_episode": full,
+                "seconds": seconds,
+                "faults": int(faults.sum()),
+                "metrics": metrics,
+                "motion_audit": motion_result,
+                "max_motion_m": {k: float(t.max()) for k, t in displacements.items()},
+            }
+            if full and args.checkpoint:
+                report.update(
+                    successes=int((success & ~faults).sum()), success_rate=float((success & ~faults).float().mean())
+                )
+            if args.trace:
+                args.trace.parent.mkdir(parents=True, exist_ok=True)
+                np.savez_compressed(
+                    args.trace,
+                    **{k: torch.stack(v).cpu().numpy() for k, v in trace.items()},
+                    outcome=(success & ~faults).cpu().numpy(),
+                    faults=faults.cpu().numpy(),
+                    names=np.array(term.names),
+                    final=samples.cpu().numpy(),
+                )
+            data = json.dumps(report, indent=2, allow_nan=False)
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(data + "\n")
+            print(data)
+            if violation is not None:
+                raise violation
+        finally:
+            env.close()
+
+
+if __name__ == "__main__":
+    main()

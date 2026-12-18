@@ -1,0 +1,176 @@
+# SPDX-License-Identifier: BSD-3-Clause
+"""Extract a blue-handled fork and spoon from the same mug and sort into two free bins."""
+
+import math
+
+import torch
+
+from isaaclab.managers import ObservationTermCfg, RewardTermCfg
+from isaaclab.utils.configclass import configclass
+
+from ..trossen_mug_lift.trossen_mug_lift_env_cfg import OBJECT_SPLIT_BASE_USD_PATH
+from .common import TABLE, EpisodeTerm, axis, item, local, norm, pose, safe, sensor, speed, touching
+from .table import BIN_Z, QUARTER_TURN, TableEnvCfg, bin_stands, clamp, in_bin, jaw, pads, release_quality
+
+CUP_XY = (-0.02, 0.06)
+TOOLS = (("fork", "object", "pad_object_contact"), ("spoon", "spoon", "pad_spoon"))
+
+
+def standing_tool(side):
+    """Head down, with the two handles fanned out on opposite sides of the mug."""
+    tilt = math.radians(10)
+    dx = 0.0125 + 0.149 * math.sin(tilt)
+    dz = 0.017 + 0.149 * math.cos(tilt)
+    pos = (CUP_XY[0] + side * dx, CUP_XY[1], TABLE + 0.001 + dz)
+    y, w = math.sin(-math.pi / 4 - tilt / 2), math.cos(-math.pi / 4 - tilt / 2)
+    return pos, (0, y, 0, w) if side < 0 else (-y, 0, w, 0)
+
+
+def tool_obs(env):
+    points = pads(env)
+    cup, cq = pose(env, "cup")
+    features = [cup - env.scene.env_origins, axis(cq), jaw(points)]
+    for kind, obj, contact in TOOLS:
+        p, q = pose(env, obj)
+        bucket, bq = pose(env, kind + "_bin")
+        handle = axis(q, 0)
+        centre = p - 0.05 * handle
+        features.extend(
+            (
+                handle,
+                axis(q),
+                p - cup,
+                points.mean(dim=1) - p,
+                centre - bucket,
+                axis(bq, 0),
+                env.scene[obj].data.root_lin_vel_w.torch,
+                touching(env, contact).float()[:, None],
+                touching(env, kind + "_inside").float()[:, None],
+            )
+        )
+    return safe(torch.cat(features, dim=1)).clamp(-1, 1)
+
+
+class SortReward(EpisodeTerm):
+    """The targets stay active together. Either utensil can be extracted first."""
+
+    names = (
+        "fork_grasp",
+        "fork_clear",
+        "fork_above",
+        "fork_released",
+        "fork_sorted",
+        "spoon_grasp",
+        "spoon_clear",
+        "spoon_above",
+        "spoon_released",
+        "spoon_sorted",
+        "one_sorted",
+        "cup_tipped",
+        "both_in",
+        "success_rate",
+    )
+
+    def score(self, env, points, kind, obj, contact, cup, valid):
+        target = kind + "_bin"
+        p, q = pose(env, obj)
+        direction = axis(q, 0)
+        head = p - 0.149 * direction
+        centre = p - 0.05 * direction
+        middle = points.mean(dim=1)
+        # Distance to an exposed section of the handle. Axial grasps slip off the end.
+        along = ((middle - p) * direction).sum(dim=1).clamp(-0.027, 0.032)
+        distance = norm(p + along[:, None] * direction - middle)
+        transverse = 1 - (jaw(points) * direction).sum(dim=1).square()
+        reach = 14 * torch.exp(-distance / 0.22) + 13 * torch.exp(-distance / 0.04) * transverse
+        clamped = clamp(env, contact, points) & (distance < 0.048)
+        grasped = self.latch(kind + "_grasp", clamped)
+        lifted = ((head[:, 2] - cup[:, 2] - 0.014) / 0.111).clamp(0, 1)
+        cleared = self.latch(kind + "_clear", clamped & (lifted >= 1))
+        delta = local(env, target, centre)
+        lateral = norm(delta[:, :2])
+        above = self.latch(kind + "_above", cleared & clamped & (lateral < 0.065))
+        inside, bottom = in_bin(env, obj, kind, target)
+        free = ~touching(env, contact)
+        contact_bin = touching(env, kind + "_inside")
+        quiet = speed(env, obj) < 0.05
+        settled = inside & cleared & free & contact_bin & quiet & bin_stands(env, target) & valid
+        count = self.consecutive(kind + "_count", settled)
+        sorted_now = count >= 12
+        released = self.latch(kind + "_released", inside & cleared & free & valid)
+
+        # Interpolate from lifting clear to carrying the centre over the long
+        # dimension of the correct bin. Dropping in transit gives the credit back.
+        long_axis = axis(pose(env, target)[1], 0)
+        alignment = (long_axis * direction).sum(dim=1).abs()
+        error = torch.hypot(lateral, (delta[:, 2] - 0.105).clamp_min(0))
+        place = torch.exp(-error / 0.16) * (30 + 20 * alignment) + 22 * torch.exp(-error / 0.045)
+        transfer = torch.where(cleared, 1.0, lifted.square())
+        carry = clamped * (12 * lifted + 10 * cleared + transfer * place)
+        supported = cleared & (lateral < 0.065) & (bottom < 0.065) & contact_bin
+        carry = torch.where(supported, torch.maximum(carry, 80 + 14 * alignment), carry)
+        carry = torch.where(settled, 94.0, carry)
+        # Retain credit briefly across first impact or a clean drop into the bin.
+        previous = self.buffer(kind + "_previous")
+        grace = self.consecutive(kind + "_flight", free)
+        flight = above & free & (grace <= 8) & (lateral < 0.08) & ~env.reset_time_outs
+        carry = torch.where(flight, torch.maximum(previous, carry), carry)
+        gain = carry - previous
+        previous.copy_(carry)
+        gain += self.peak(kind + "_reach", reach * ~cleared)
+        gain += 14 * self.peak(kind + "_pinch", clamped.float())
+        gain += 14 * self.peak(kind + "_extract", clamped * lifted)
+        gain += 18 * self.peak(kind + "_aim", clamped * transfer * place / 72)
+        # Release is chosen by the policy. Pay for progressing through the
+        # latch's dead band only over a bin that can actually catch this tool.
+        ready = above & (lateral < 0.055) & (alignment > 0.65) & (bottom < 0.12)
+        gain += 24 * self.peak(kind + "_let_go", release_quality(env, free) * ready)
+        gain += 85 * self.peak(kind + "_settle", (count / 12).clamp_max(1))
+        return gain, (grasped, cleared, above, released, sorted_now)
+
+    def __call__(self, env):
+        points = pads(env)
+        cup, q = pose(env, "cup")
+        tipped = self.latch("tipped", axis(q)[:, 2] < 0.6)
+        standing = (axis(q)[:, 2] > 0.96) & (speed(env, "cup") < 0.05)
+        valid = ~env.reset_terminated
+        fork, f = self.score(env, points, *TOOLS[0], cup, valid)
+        spoon, s = self.score(env, points, *TOOLS[1], cup, valid)
+        both = f[-1] & s[-1]
+        released = ~env.action_manager.get_term("gripper_action")._closed[:, 0]
+        clear = (
+            torch.minimum(
+                norm(points.mean(dim=1) - pose(env, "object")[0]), norm(points.mean(dim=1) - pose(env, "spoon")[0])
+            )
+            > 0.065
+        )
+        complete = self.consecutive("both", both & standing & released & clear & valid) >= 18
+        self.record(*f, *s, f[-1] | s[-1], tipped, both, complete)
+        gain = fork + spoon + 150 * self.peak("done", complete.float()) - 8 * self.peak("fall", tipped.float())
+        return safe(gain) / env.step_dt + 16 * complete
+
+
+@configclass
+class UtensilSortEnvCfg(TableEnvCfg):
+    def __post_init__(self):
+        super().__post_init__()
+        self.configure(40.0, eye=(0.22, -0.60, 0.56), lookat=(-0.02, 0.05, 0.14))
+        mug = self.scene.object
+        mug.spawn.usd_path = OBJECT_SPLIT_BASE_USD_PATH
+        self.scene.cup = item(mug, "Cup", "mug", (*CUP_XY, TABLE + 0.001), QUARTER_TURN)
+        self.scene.object = item(mug, "Object", "fork", *standing_tool(-1))
+        self.scene.spoon = item(mug, "Spoon", "spoon", *standing_tool(1))
+        self.scene.fork_bin = item(mug, "ForkBin", "blue_bin", (-0.205, 0.045, BIN_Z), QUARTER_TURN)
+        self.scene.spoon_bin = item(mug, "SpoonBin", "red_bin", (0.165, 0.045, BIN_Z), QUARTER_TURN)
+        self.scene.pad_spoon = sensor("Robot/follower_left_gripper_.*", "Spoon")
+        self.scene.fork_inside = sensor("Object", "ForkBin")
+        self.scene.spoon_inside = sensor("Spoon", "SpoonBin")
+        self.observations.policy.tools = ObservationTermCfg(func=tool_obs)
+        self.rewards.task = RewardTermCfg(func=SortReward, weight=1.0)
+
+
+@configclass
+class UtensilSortEnvCfgPlay(UtensilSortEnvCfg):
+    def __post_init__(self):
+        super().__post_init__()
+        self.scene.num_envs = 32
